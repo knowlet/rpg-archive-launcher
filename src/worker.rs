@@ -37,47 +37,227 @@ impl WorkerPermit {
         }
     }
 }
-/// Terminate this process if `parent` exits. Linux uses `PR_SET_PDEATHSIG`.
-/// macOS blocks in `kqueue` until that process exits. Either path runs while
-/// archive parsing or decoding is in progress on another thread or the signal.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn install_parent_exit_kill() {
-    let parent = unsafe { libc::getppid() };
-    #[cfg(target_os = "linux")]
-    unsafe {
-        if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong) != 0
-            || libc::getppid() != parent
-        {
+/// Inherited from the launcher. Linux: a pidfd for the launcher process.
+/// macOS: the socket the launcher writes its pid on.
+const SUPERVISOR_FD: i32 = 3;
+/// Socket the child writes one ack byte on after the watch is installed.
+const SUPERVISOR_ACK: i32 = 4;
+
+/// Stop when the launcher process exits, including during archive parsing.
+/// Linux polls a pidfd, which stays valid for the process rather than the
+/// spawning thread. The caller must already hold `SUPERVISOR_FD`.
+#[cfg(target_os = "linux")]
+fn block_on_pidfd(fd: std::os::fd::RawFd) {
+    let mut pollfd = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    loop {
+        let ready = unsafe { libc::poll(&mut pollfd, 1, -1) };
+        if ready < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return;
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn watch_supervisor_pidfd(fd: std::os::fd::RawFd) {
+    thread::spawn(move || {
+        block_on_pidfd(fd);
+        unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
+    });
+}
+
+/// macOS has no pidfd. `pid` was sent by the launcher before initialization.
+#[cfg(target_os = "macos")]
+fn watch_supervisor_pid(pid: libc::pid_t) {
+    thread::spawn(move || unsafe {
+        let queue = libc::kqueue();
+        if queue < 0 {
+            libc::kill(libc::getpid(), libc::SIGKILL);
+            return;
+        }
+        let mut change = libc::kevent {
+            ident: pid as libc::uintptr_t,
+            filter: libc::EVFILT_PROC,
+            flags: libc::EV_ADD | libc::EV_ENABLE,
+            fflags: libc::NOTE_EXIT,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        let ready = libc::kevent(queue, &change, 1, &mut change, 1, std::ptr::null());
+        if ready >= 0 || libc::kill(pid, 0) != 0 {
             libc::kill(libc::getpid(), libc::SIGKILL);
         }
-    }
+    });
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn register_with_launcher() -> Result<()> {
+    #[cfg(target_os = "linux")]
+    watch_supervisor_pidfd(SUPERVISOR_FD);
     #[cfg(target_os = "macos")]
     {
-        thread::spawn(move || unsafe {
-            let queue = libc::kqueue();
-            if queue < 0 {
-                libc::kill(libc::getpid(), libc::SIGKILL);
-                return;
-            }
-            let mut change = libc::kevent {
-                ident: parent as libc::uintptr_t,
-                filter: libc::EVFILT_PROC,
-                flags: libc::EV_ADD | libc::EV_ENABLE,
-                fflags: libc::NOTE_EXIT,
-                data: 0,
-                udata: std::ptr::null_mut(),
-            };
-            if libc::getppid() != parent {
-                libc::kill(libc::getpid(), libc::SIGKILL);
-                return;
-            }
-            let ready = libc::kevent(queue, &change, 1, &mut change, 1, std::ptr::null());
-            if ready >= 0 || libc::getppid() != parent {
-                libc::kill(libc::getpid(), libc::SIGKILL);
-            }
-        });
+        let mut bytes = [0u8; 4];
+        let n = unsafe { libc::read(SUPERVISOR_FD, bytes.as_mut_ptr().cast(), bytes.len()) };
+        if n != 4 {
+            return Err("launcher did not send its process id".into());
+        }
+        watch_supervisor_pid(i32::from_ne_bytes(bytes));
     }
-    let _ = parent;
+    let byte = [1u8];
+    let wrote = unsafe { libc::write(SUPERVISOR_ACK, byte.as_ptr().cast(), 1) };
+    unsafe { libc::close(SUPERVISOR_ACK) };
+    if wrote != 1 {
+        return Err("cannot acknowledge launcher supervision".into());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn open_pidfd(pid: libc::pid_t) -> io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::FromRawFd;
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd as _) })
+}
+
+struct Supervision {
+    #[cfg(target_os = "linux")]
+    pidfd: std::os::fd::OwnedFd,
+    parent: std::os::fd::OwnedFd,
+    child: std::os::fd::OwnedFd,
+}
+
+fn prepare_supervision() -> Result<Supervision> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    let mut ends = [0; 2];
+    if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, ends.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error().to_string());
+    }
+    for fd in ends {
+        unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+    }
+    #[cfg(target_os = "linux")]
+    let pidfd = open_pidfd(unsafe { libc::getpid() }).map_err(|e| e.to_string())?;
+    Ok(Supervision {
+        #[cfg(target_os = "linux")]
+        pidfd,
+        parent: unsafe { OwnedFd::from_raw_fd(ends[0]) },
+        child: unsafe { OwnedFd::from_raw_fd(ends[1]) },
+    })
+}
+
+impl Supervision {
+    fn install(&self, command: &mut Command) {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::process::CommandExt;
+        #[cfg(target_os = "linux")]
+        let pidfd = self.pidfd.as_raw_fd();
+        let ack = self.child.as_raw_fd();
+        unsafe {
+            command.pre_exec(move || {
+                #[cfg(target_os = "linux")]
+                if libc::dup2(pidfd, SUPERVISOR_FD) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                #[cfg(target_os = "macos")]
+                if libc::dup2(ack, SUPERVISOR_FD) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::dup2(ack, SUPERVISOR_ACK) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+
+    fn wait_for_ack(self) -> Result<()> {
+        use std::os::fd::AsRawFd;
+        // Drop the parent's copy so the child's ack is the only writer.
+        let parent = self.parent.as_raw_fd();
+        #[cfg(target_os = "macos")]
+        {
+            let bytes = (unsafe { libc::getpid() } as i32).to_ne_bytes();
+            if write_all_fd(parent, &bytes).is_err() {
+                return Err("cannot tell the decoder which process to watch".into());
+            }
+        }
+        drop(self.child);
+        read_supervision_ack(parent)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn write_all_fd(fd: std::os::fd::RawFd, mut bytes: &[u8]) -> io::Result<()> {
+    while !bytes.is_empty() {
+        let n = unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        bytes = &bytes[n as usize..];
+    }
+    Ok(())
+}
+
+fn read_supervision_ack(fd: std::os::fd::RawFd) -> Result<()> {
+    let start = Instant::now();
+    let mut byte = [0u8; 1];
+    loop {
+        if start.elapsed() >= TIMEOUT {
+            return Err("decoder did not register supervision".into());
+        }
+        let mut pollfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut pollfd, 1, POLL.as_millis() as i32) };
+        if ready < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err.to_string());
+        }
+        if ready == 0 {
+            continue;
+        }
+        let n = unsafe { libc::read(fd, byte.as_mut_ptr().cast(), 1) };
+        if n == 1 {
+            return Ok(());
+        }
+        if n == 0 {
+            return Err("decoder exited before registering supervision".into());
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err.to_string());
+    }
+}
+
+fn finish_failed_child(
+    watch_stop: &std::sync::atomic::AtomicBool,
+    watchdog: thread::JoinHandle<()>,
+    child: &mut Child,
+    before_reap: impl FnOnce(),
+) {
+    watch_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    let _ = watchdog.join();
+    before_reap();
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 fn frame_read(input: &mut impl Read, maximum: usize) -> io::Result<Vec<u8>> {
@@ -127,9 +307,9 @@ pub fn serve() -> Result<()> {
     return Err("decoder worker unsupported on this OS".into());
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        // The launcher's watchdog dies with the launcher. This process must
-        // stop itself, including mid-decode, when that parent is gone.
-        install_parent_exit_kill();
+        // Acknowledge the inherited launcher handle before reading the
+        // archive path. Initialization is not sent until this returns.
+        register_with_launcher()?;
         crate::isolation::install_worker_limits().map_err(|e| e.to_string())?;
         let permit = WorkerPermit { _private: () };
         let mut input = io::stdin().lock();
@@ -287,16 +467,20 @@ impl DecoderWorker {
             &[OsStr::new("__decoder-worker")],
             archive,
             password,
+            true,
         )
     }
 
     /// `program` is the file actually executed. `args` are its arguments, so a
     /// test can run `python3 script` without executing a file it just wrote.
+    /// `supervise` waits for the child to watch this process before any
+    /// archive bytes are sent. Interpreters that do not run `serve` pass false.
     pub fn spawn_with(
         program: &Path,
         args: &[&OsStr],
         archive: &Path,
         password: &str,
+        supervise: bool,
     ) -> Result<Self> {
         if !cfg!(any(target_os = "linux", target_os = "macos")) {
             return Err("decoder worker unsupported on this OS".into());
@@ -309,6 +493,14 @@ impl DecoderWorker {
         if init.len() > MAX_REQUEST {
             return Err("worker initialization exceeds limit".into());
         }
+        // Created before the child so a failure here cannot reap a live pid
+        // out from under the RSS watchdog.
+        let (stop_read, stop_write) = io::pipe().map_err(|e| e.to_string())?;
+        let supervision = if supervise {
+            Some(prepare_supervision()?)
+        } else {
+            None
+        };
         let mut command = Command::new(program);
         command
             .args(args)
@@ -319,6 +511,9 @@ impl DecoderWorker {
         // inherited the pipes; otherwise one could keep stdout open forever.
         #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        if let Some(supervision) = &supervision {
+            supervision.install(&mut command);
+        }
         let mut child = command.spawn().map_err(|e| e.to_string())?;
         let input = child.stdin.take();
         #[cfg(unix)]
@@ -355,16 +550,20 @@ impl DecoderWorker {
                 thread::sleep(POLL);
             }
         });
-        let stdout = child.stdout.take().ok_or("worker stdout missing")?;
-        let (send, replies) = mpsc::sync_channel(1);
-        let (stop_read, stop_write) = match io::pipe() {
-            Ok(pipe) => pipe,
-            Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(error.to_string());
+        if let Some(supervision) = supervision
+            && let Err(error) = supervision.wait_for_ack()
+        {
+            finish_failed_child(&watch_stop, watchdog, &mut child, || {});
+            return Err(error);
+        }
+        let stdout = match child.stdout.take() {
+            Some(stdout) => stdout,
+            None => {
+                finish_failed_child(&watch_stop, watchdog, &mut child, || {});
+                return Err("worker stdout missing".into());
             }
         };
+        let (send, replies) = mpsc::sync_channel(1);
         let reader = thread::spawn(move || read_stdout(stdout, stop_read, send));
         let mut worker = Self {
             child,
@@ -923,16 +1122,18 @@ mod tests {
         if supervisor == 0 {
             let worker = unsafe { libc::fork() };
             if worker == 0 {
-                install_parent_exit_kill();
+                use std::os::fd::AsRawFd;
+                let pidfd = open_pidfd(unsafe { libc::getppid() }).unwrap();
+                let fd = pidfd.as_raw_fd();
+                std::mem::forget(pidfd);
                 let id = (unsafe { libc::getpid() } as i32).to_ne_bytes();
                 unsafe {
                     libc::write(notify[1], id.as_ptr().cast(), id.len());
                     libc::close(notify[0]);
                     libc::close(notify[1]);
-                    loop {
-                        libc::pause();
-                    }
                 }
+                block_on_pidfd(fd);
+                unsafe { libc::_exit(0) };
             }
             unsafe {
                 libc::close(notify[0]);
@@ -965,5 +1166,30 @@ mod tests {
         }
         unsafe { libc::kill(worker, libc::SIGKILL) };
         panic!("decoder {worker} kept running after its parent died");
+    }
+
+    #[test]
+    fn failed_spawn_joins_the_watchdog_before_reaping() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let watch_stop = std::sync::Arc::new(AtomicBool::new(false));
+        let stop = watch_stop.clone();
+        let exited = std::sync::Arc::new(AtomicBool::new(false));
+        let exited_thread = exited.clone();
+        let watchdog = std::thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                std::thread::yield_now();
+            }
+            exited_thread.store(true, Ordering::SeqCst);
+        });
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        finish_failed_child(&watch_stop, watchdog, &mut child, || {
+            assert!(
+                exited.load(Ordering::SeqCst),
+                "reaped the child while its watchdog was still running"
+            );
+        });
     }
 }

@@ -18,6 +18,7 @@ fn spawn_script(
         &[script.as_os_str()],
         archive,
         password,
+        false,
     )
 }
 fn worker(path: &Path, password: &str) -> Result<DecoderWorker, String> {
@@ -187,6 +188,22 @@ fn worker_exit_with_descendant_holding_stdout_does_not_hang() {
     );
 }
 
+#[test]
+fn spawning_thread_exit_does_not_kill_the_worker() {
+    use std::thread;
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("game.7z");
+    fixture(&archive, "rmmz_core");
+    let archive_thread = archive.clone();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let spawner = thread::spawn(move || {
+        let decoder = worker(&archive_thread, "秘密🔑").unwrap();
+        sender.send(decoder).unwrap();
+    });
+    let mut decoder = receiver.recv().unwrap();
+    spawner.join().unwrap();
+    assert_eq!(decoder.read("遊戲/index.html").unwrap(), b"synthetic only");
+}
 #[test]
 fn worker_rejects_oversize_entry_before_payload_response() {
     let dir = tempfile::tempdir().unwrap();

@@ -348,6 +348,25 @@ impl<S: ArchiveSource> Filesystem<S> {
         self.writable(to)?;
         self.check_revision()?;
         self.destination(to)?;
+        let in_upper = matches!(
+            self.upper
+                .as_ref()
+                .unwrap()
+                .0
+                .occupancy(from)
+                .map_err(|e| e.to_string())?,
+            Some(Occupancy::Data(_))
+        );
+        if in_upper {
+            // The bytes are already in the WAL. Rename records only the names.
+            return self
+                .upper
+                .as_mut()
+                .unwrap()
+                .0
+                .rename(from, to)
+                .map_err(|e| e.to_string());
+        }
         if self.metadata(from)?.directory {
             return Err("is a directory".into());
         }
@@ -556,6 +575,41 @@ mod tests {
         assert_eq!(fs.source.reads, 0, "oversized source was read");
         assert_eq!(fs.metadata("game/save/from").unwrap().size, u64::MAX);
         assert!(fs.metadata("game/save/to").is_err());
+    }
+    #[test]
+    fn renaming_an_upper_file_does_not_rewrite_its_payload() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = dir.path().join("upper.wal");
+        let payload = vec![5u8; 8 * 1024];
+        {
+            let mut store = Store::open(&wal).unwrap();
+            store.bind_archive([42; 32]).unwrap();
+            store.put("game/save/slot", &payload).unwrap();
+        }
+        let mut lower = BTreeMap::new();
+        lower.insert("game/save/only-lower".into(), b"from-lower".to_vec());
+        let mut fs = Filesystem::readonly(Synthetic(lower))
+            .unwrap()
+            .with_upper(Store::open(&wal).unwrap(), "game/save")
+            .unwrap();
+        let before = std::fs::metadata(&wal).unwrap().len();
+        fs.rename_save("game/save/slot", "game/save/moved").unwrap();
+        let growth = std::fs::metadata(&wal).unwrap().len() - before;
+        assert!(
+            growth < 256,
+            "renaming an Upper file appended {growth} bytes"
+        );
+        assert_eq!(
+            fs.read_at("game/save/moved", 0, payload.len()).unwrap(),
+            payload
+        );
+        assert!(fs.read_at("game/save/slot", 0, 16).is_err());
+        fs.rename_save("game/save/only-lower", "game/save/copied")
+            .unwrap();
+        assert_eq!(
+            fs.read_at("game/save/copied", 0, 16).unwrap(),
+            b"from-lower"
+        );
     }
     struct Synthetic(BTreeMap<String, Vec<u8>>);
     impl ArchiveSource for Synthetic {

@@ -265,7 +265,7 @@ pub fn readonly(
         .iter()
         .map(|s| s.as_ptr() as *mut c_char)
         .collect::<Vec<_>>();
-    let names = NameMap::from_paths(fs.lower_paths());
+    let names = NameMap::from_paths(fs.lower_paths())?;
     let mut state = State {
         fs,
         names,
