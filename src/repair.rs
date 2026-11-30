@@ -129,7 +129,7 @@ pub fn remove_pixi_sourcemap(content: &str) -> (String, usize) {
     (PIXI_MAP.replace_all(content, "").into_owned(), count)
 }
 
-fn previous_pixi_sourcemap_repair(content: &str) -> String {
+pub(crate) fn previous_pixi_sourcemap_repair(content: &str) -> String {
     let count = PREVIOUS_PIXI_MAP.find_iter(content).count();
     if count == 0 {
         return content.to_owned();

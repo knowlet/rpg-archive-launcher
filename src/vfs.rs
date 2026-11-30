@@ -159,14 +159,44 @@ impl Overlay {
             .map_err(|e| e.to_string())
     }
 
+    /// Digest of the Upper bytes from before a provisional strip.
+    pub(crate) fn pending_comparison(&self, path: &str) -> Result<Option<[u8; 32]>> {
+        Self::validate(path)?;
+        self.upper
+            .pending_comparison(path)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Write the stripped bytes and the digest of the bytes they replaced.
+    /// The archive comparison stays pending.
+    pub(crate) fn record_pending_strip(
+        &mut self,
+        path: &str,
+        prior_sha256: [u8; 32],
+        data: &[u8],
+    ) -> Result<()> {
+        Self::validate(path)?;
+        let limit = file_limit(path, None);
+        if data.len() > limit {
+            return Err("file exceeds bounded Overlay buffer limit".into());
+        }
+        if !self.exists(path)? {
+            return Err("file not found".into());
+        }
+        self.upper
+            .put_pending_comparison(path, data, prior_sha256)
+            .map_err(|e| e.to_string())
+    }
+
     /// Record that the live Upper bytes are already the current repair.
-    /// A metadata-only note that does not fit in the WAL leaves the mark unset
-    /// and returns `Ok`. Write and sync failures still fail.
+    /// A metadata-only note that does not fit in the WAL, or that would put
+    /// live state over 16 MiB, leaves the mark unset and returns `Ok`.
+    /// Write and sync failures still fail.
     pub(crate) fn note_current_repair(&mut self, path: &str) -> Result<()> {
         Self::validate(path)?;
         match self.upper.note_current_repair(path) {
             Ok(()) => Ok(()),
-            Err(error) if Store::is_unwritten_wal_full(&error) => Ok(()),
+            Err(error) if Store::is_unwritten_capacity(&error) => Ok(()),
             Err(error) => Err(error.to_string()),
         }
     }
