@@ -7,6 +7,19 @@ use sevenz_rust2::{
     encoder_options::{AesEncoderOptions, Lzma2Options},
 };
 use std::{fs, path::Path};
+fn spawn_script(
+    interpreter: &str,
+    script: &Path,
+    archive: &Path,
+    password: &str,
+) -> Result<DecoderWorker, String> {
+    DecoderWorker::spawn_with(
+        Path::new(interpreter),
+        &[script.as_os_str()],
+        archive,
+        password,
+    )
+}
 fn worker(path: &Path, password: &str) -> Result<DecoderWorker, String> {
     DecoderWorker::spawn(
         Path::new(env!("CARGO_BIN_EXE_rpg-archive-launcher")),
@@ -115,17 +128,18 @@ fn source_mutation_invalidates_cached_read() {
 }
 #[test]
 fn worker_eof_and_stalled_input_are_bounded() {
-    use std::{
-        os::unix::fs::PermissionsExt,
-        time::{Duration, Instant},
-    };
+    use std::time::{Duration, Instant};
     let dir = tempfile::tempdir().unwrap();
     let fake = dir.path().join("fake-worker");
-    fs::write(&fake, b"#!/bin/sh\nexec /bin/sleep 60\n").unwrap();
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(&fake, b"exec /bin/sleep 60\n").unwrap();
     let start = Instant::now();
     // Larger than a minimal pipe buffer: the timeout must cover writes too.
-    let result = DecoderWorker::spawn(&fake, Path::new(&"a".repeat(10000)), &"p".repeat(4096));
+    let result = spawn_script(
+        "/bin/sh",
+        &fake,
+        Path::new(&"a".repeat(10000)),
+        &"p".repeat(4096),
+    );
     assert!(result.is_err());
     assert!(start.elapsed() < Duration::from_secs(36));
     assert!(start.elapsed() >= Duration::from_secs(29));
@@ -134,10 +148,7 @@ fn worker_eof_and_stalled_input_are_bounded() {
 
 #[test]
 fn worker_exit_with_descendant_holding_stdout_does_not_hang() {
-    use std::{
-        os::unix::fs::PermissionsExt,
-        time::{Duration, Instant},
-    };
+    use std::time::{Duration, Instant};
     let dir = tempfile::tempdir().unwrap();
     let fake = dir.path().join("fake-worker");
     let marker = dir.path().join("descendant.pid");
@@ -145,12 +156,11 @@ fn worker_exit_with_descendant_holding_stdout_does_not_hang() {
     fs::write(
         &fake,
         format!(
-            "#!/bin/sh\n/bin/sleep 60 &\necho $! > '{}'\nexit 0\n",
+            "/bin/sleep 60 &\necho $! > '{}'\nexit 0\n",
             marker.display()
         ),
     )
     .unwrap();
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
     // Orphans of the exited shell are reparented here, which is what leaves
     // a killed descendant as a zombie if stop() only waits for the leader.
     #[cfg(target_os = "linux")]
@@ -158,7 +168,7 @@ fn worker_exit_with_descendant_holding_stdout_does_not_hang() {
         libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
     }
     let start = Instant::now();
-    let result = DecoderWorker::spawn(&fake, Path::new("ignored"), "");
+    let result = spawn_script("/bin/sh", &fake, Path::new("ignored"), "");
     let elapsed = start.elapsed();
     assert!(result.is_err());
     // Neither the 30 s exchange timeout nor the 60 s descendant is waited on.
@@ -209,13 +219,11 @@ fn worker_rejects_oversize_entry_before_payload_response() {
 
 #[test]
 fn oversized_range_reply_retires_the_worker() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let fake = dir.path().join("wide-worker");
     fs::write(
         &fake,
-        r#"#!/usr/bin/python3
-import json, struct, sys
+        r#"import json, struct, sys
 def read_frame():
     header = sys.stdin.buffer.read(4)
     if len(header) < 4:
@@ -235,8 +243,7 @@ write_frame(b"\x00ok")
 "#,
     )
     .unwrap();
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
-    let mut source = DecoderWorker::spawn(&fake, Path::new("ignored"), "").unwrap();
+    let mut source = spawn_script("/usr/bin/python3", &fake, Path::new("ignored"), "").unwrap();
     let error = source.read_range("a.txt", 0, 4).unwrap_err();
     assert!(error.contains("more than the requested range"), "{error}");
     let again = source.read_range("a.txt", 0, 4).unwrap_err();
@@ -245,13 +252,11 @@ write_frame(b"\x00ok")
 
 #[test]
 fn revision_reply_with_a_payload_retires_the_worker() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let fake = dir.path().join("revision-worker");
     fs::write(
         &fake,
-        r#"#!/usr/bin/python3
-import json, struct, sys
+        r#"import json, struct, sys
 def read_frame():
     header = sys.stdin.buffer.read(4)
     if len(header) < 4:
@@ -269,10 +274,70 @@ write_frame(b"\x00not-empty")
 "#,
     )
     .unwrap();
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
-    let mut source = DecoderWorker::spawn(&fake, Path::new("ignored"), "").unwrap();
+    let mut source = spawn_script("/usr/bin/python3", &fake, Path::new("ignored"), "").unwrap();
     let error = source.revision_sha256().unwrap_err();
     assert!(error.contains("not empty"), "{error}");
     let again = source.read_range("a.txt", 0, 4).unwrap_err();
     assert!(again.contains("unavailable"), "{again}");
+}
+
+#[test]
+fn reader_joins_when_a_detached_descendant_holds_stdout() {
+    use std::{
+        io::Read,
+        time::{Duration, Instant},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let fake = dir.path().join("hold-stdout.py");
+    let ready = dir.path().join("ready");
+    let ready_c = std::ffi::CString::new(ready.to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(ready_c.as_ptr(), 0o600) }, 0);
+    fs::write(
+        &fake,
+        format!(
+            r#"import json, os, struct, sys, time
+def read_frame():
+    header = sys.stdin.buffer.read(4)
+    if len(header) < 4:
+        return b""
+    n = struct.unpack("<I", header)[0]
+    return sys.stdin.buffer.read(n)
+def write_frame(payload: bytes):
+    sys.stdout.buffer.write(struct.pack("<I", len(payload)) + payload)
+    sys.stdout.buffer.flush()
+read_frame()
+body = json.dumps([[["a.txt", 1]], [0] * 32]).encode()
+write_frame(b"\x00" + body)
+if os.fork() == 0:
+    os.setpgid(0, 0)
+    fd = os.open("{fifo}", os.O_WRONLY)
+    os.write(fd, str(os.getpid()).encode())
+    os.close(fd)
+    while True:
+        time.sleep(3600)
+else:
+    os._exit(0)
+"#,
+            fifo = ready.display()
+        ),
+    )
+    .unwrap();
+    let source = spawn_script("/usr/bin/python3", &fake, Path::new("ignored"), "").unwrap();
+    let mut ready_file = fs::File::open(&ready).unwrap();
+    let mut text = String::new();
+    ready_file.read_to_string(&mut text).unwrap();
+    let holder: i32 = text.trim().parse().unwrap();
+    let start = Instant::now();
+    drop(source);
+    let elapsed = start.elapsed();
+    let still_alive = unsafe { libc::kill(holder, 0) } == 0;
+    unsafe { libc::kill(holder, libc::SIGKILL) };
+    assert!(
+        still_alive,
+        "descendant {holder} died and closed stdout before the reader could be cancelled"
+    );
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "reader stayed blocked for {elapsed:?}"
+    );
 }

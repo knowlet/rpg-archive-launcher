@@ -134,10 +134,10 @@ impl<S: ArchiveSource> Filesystem<S> {
         Ok(key)
     }
     fn check_revision(&mut self) -> Result<()> {
-        if self.source.revision_sha256()? != self.revision {
-            return Err("archive revision changed".into());
-        }
-        Ok(())
+        // The digest was fixed at construction. Later calls only validate the
+        // source stamp; hashing the archive here repeats the whole file on
+        // every metadata lookup.
+        self.source.ensure_unchanged()
     }
     fn under_save(&self, key: &str) -> Option<(&Store, &str)> {
         let (upper, prefix) = self.upper.as_ref()?;
@@ -344,7 +344,24 @@ impl<S: ArchiveSource> Filesystem<S> {
         self.writable(to)?;
         self.check_revision()?;
         self.destination(to)?;
-        let data = self.read_at(from, 0, MAX_BYTES)?;
+        if self.metadata(from)?.directory {
+            return Err("is a directory".into());
+        }
+        let Some(size) = self.file_len(from)? else {
+            return Err("file not found".into());
+        };
+        let overhead = 9usize
+            .checked_add(from.len())
+            .and_then(|n| n.checked_add(to.len()))
+            .ok_or_else(|| "rename size overflow".to_string())?;
+        if overhead > MAX_BYTES || size > (MAX_BYTES - overhead) as u64 {
+            return Err("save exceeds file limit".into());
+        }
+        let size = size as usize;
+        let data = self.read_at(from, 0, size)?;
+        if data.len() != size {
+            return Err("incomplete save source".into());
+        }
         self.upper
             .as_mut()
             .unwrap()
@@ -422,6 +439,119 @@ mod tests {
         // 16 reads of 4 KiB move 64 KiB, not 16 copies of the 4 MiB entry.
         assert_eq!(fs.source.full_reads, 0);
         assert_eq!(fs.source.served, 16 * 4096 + 3);
+    }
+    #[test]
+    fn chunked_reads_do_not_rehash_the_archive() {
+        struct Source {
+            data: Vec<u8>,
+            hashes: usize,
+            checks: usize,
+        }
+        impl ArchiveSource for Source {
+            fn entries(&self) -> Vec<(String, Option<u64>)> {
+                vec![("big.bin".into(), Some(self.data.len() as u64))]
+            }
+            fn read(&mut self, _: &str) -> Result<Vec<u8>> {
+                Ok(self.data.clone())
+            }
+            fn read_range(&mut self, _: &str, offset: u64, length: usize) -> Result<Vec<u8>> {
+                Ok(crate::archive::slice_range(
+                    self.data.clone(),
+                    offset,
+                    length,
+                ))
+            }
+            fn revision_sha256(&mut self) -> Result<[u8; 32]> {
+                self.hashes += 1;
+                Ok([7; 32])
+            }
+            fn ensure_unchanged(&mut self) -> Result<()> {
+                self.checks += 1;
+                Ok(())
+            }
+        }
+        let data = vec![3u8; 64 * 1024];
+        let mut fs = Filesystem::readonly(Source {
+            data: data.clone(),
+            hashes: 0,
+            checks: 0,
+        })
+        .unwrap();
+        assert_eq!(fs.source.hashes, 1);
+        for chunk in 0..8u64 {
+            let offset = chunk * 4096;
+            assert_eq!(
+                fs.read_at("big.bin", offset, 4096).unwrap(),
+                &data[offset as usize..offset as usize + 4096]
+            );
+        }
+        assert_eq!(fs.source.hashes, 1, "metadata hashed the archive again");
+        assert!(
+            fs.source.checks >= 8,
+            "ranged reads skipped source validation"
+        );
+    }
+    #[test]
+    fn rename_save_rejects_a_short_lower_reply() {
+        struct Short {
+            declared: u64,
+            reply: usize,
+            reads: usize,
+        }
+        impl ArchiveSource for Short {
+            fn entries(&self) -> Vec<(String, Option<u64>)> {
+                vec![("game/save/from".into(), Some(self.declared))]
+            }
+            fn read(&mut self, _: &str) -> Result<Vec<u8>> {
+                self.reads += 1;
+                Ok(vec![1; self.reply])
+            }
+            fn read_range(&mut self, _: &str, _: u64, _: usize) -> Result<Vec<u8>> {
+                self.reads += 1;
+                Ok(vec![1; self.reply])
+            }
+            fn revision_sha256(&mut self) -> Result<[u8; 32]> {
+                Ok([42; 32])
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut fs = Filesystem::readonly(Short {
+            declared: 32,
+            reply: 4,
+            reads: 0,
+        })
+        .unwrap()
+        .with_upper(
+            Store::open(dir.path().join("upper.wal")).unwrap(),
+            "game/save",
+        )
+        .unwrap();
+        let error = fs
+            .rename_save("game/save/from", "game/save/to")
+            .unwrap_err();
+        assert!(error.contains("incomplete"), "{error}");
+        assert_eq!(fs.metadata("game/save/from").unwrap().size, 32);
+        assert!(fs.metadata("game/save/to").is_err());
+        assert_eq!(fs.source.reads, 1);
+
+        let mut fs = Filesystem::readonly(Short {
+            declared: u64::MAX,
+            reply: 0,
+            reads: 0,
+        })
+        .unwrap()
+        .with_upper(
+            Store::open(dir.path().join("huge.wal")).unwrap(),
+            "game/save",
+        )
+        .unwrap();
+        let error = fs
+            .rename_save("game/save/from", "game/save/to")
+            .unwrap_err();
+        assert!(error.contains("exceeds file limit"), "{error}");
+        assert_eq!(fs.source.reads, 0, "oversized source was read");
+        assert_eq!(fs.metadata("game/save/from").unwrap().size, u64::MAX);
+        assert!(fs.metadata("game/save/to").is_err());
     }
     struct Synthetic(BTreeMap<String, Vec<u8>>);
     impl ArchiveSource for Synthetic {

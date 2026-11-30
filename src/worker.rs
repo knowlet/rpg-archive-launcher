@@ -2,6 +2,7 @@
 //! filesystem/network sandbox. macOS RSS enforcement is sampled, not a hard cap.
 use crate::archive::ArchiveSource;
 use std::{
+    ffi::OsStr,
     io::{self, Read, Write},
     path::Path,
     process::{Child, ChildStdin, Command, Stdio},
@@ -19,8 +20,6 @@ const POLL: Duration = Duration::from_millis(20);
 /// After the child exits, how long its final reply may take to arrive. Only a
 /// descendant still holding stdout keeps the pipe open past the exit.
 const EXIT_GRACE: Duration = Duration::from_secs(1);
-/// How long Drop waits for the reader thread before detaching it.
-const READER_JOIN: Duration = Duration::from_secs(2);
 type Result<T> = std::result::Result<T, String>;
 
 pub(crate) struct WorkerPermit {
@@ -169,6 +168,8 @@ pub struct DecoderWorker {
     reader: Option<thread::JoinHandle<()>>,
     entries: Vec<(String, Option<u64>)>,
     revision: [u8; 32],
+    /// Closing this wakes the stdout reader even if a descendant still holds the pipe.
+    stdout_shutdown: Option<io::PipeWriter>,
     failed: bool,
     reaped: bool,
     watchdog: Option<thread::JoinHandle<()>>,
@@ -235,6 +236,22 @@ fn wait_group(pid: i32, flags: libc::c_int) -> GroupWait {
 
 impl DecoderWorker {
     pub fn spawn(executable: &Path, archive: &Path, password: &str) -> Result<Self> {
+        Self::spawn_with(
+            executable,
+            &[OsStr::new("__decoder-worker")],
+            archive,
+            password,
+        )
+    }
+
+    /// `program` is the file actually executed. `args` are its arguments, so a
+    /// test can run `python3 script` without executing a file it just wrote.
+    pub fn spawn_with(
+        program: &Path,
+        args: &[&OsStr],
+        archive: &Path,
+        password: &str,
+    ) -> Result<Self> {
         if !cfg!(any(target_os = "linux", target_os = "macos")) {
             return Err("decoder worker unsupported on this OS".into());
         }
@@ -246,9 +263,9 @@ impl DecoderWorker {
         if init.len() > MAX_REQUEST {
             return Err("worker initialization exceeds limit".into());
         }
-        let mut command = Command::new(executable);
+        let mut command = Command::new(program);
         command
-            .arg("__decoder-worker")
+            .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -292,17 +309,17 @@ impl DecoderWorker {
                 thread::sleep(POLL);
             }
         });
-        let mut stdout = child.stdout.take().ok_or("worker stdout missing")?;
+        let stdout = child.stdout.take().ok_or("worker stdout missing")?;
         let (send, replies) = mpsc::sync_channel(1);
-        let reader = thread::spawn(move || {
-            loop {
-                let reply = frame_read(&mut stdout, MAX_RESPONSE);
-                let failed = reply.is_err();
-                if send.send(reply).is_err() || failed {
-                    break;
-                }
+        let (stop_read, stop_write) = match io::pipe() {
+            Ok(pipe) => pipe,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error.to_string());
             }
-        });
+        };
+        let reader = thread::spawn(move || read_stdout(stdout, stop_read, send));
         let mut worker = Self {
             child,
             input,
@@ -310,6 +327,7 @@ impl DecoderWorker {
             reader: Some(reader),
             entries: Vec::new(),
             revision: [0; 32],
+            stdout_shutdown: Some(stop_write),
             failed: false,
             reaped: false,
             watchdog: Some(watchdog),
@@ -548,37 +566,160 @@ impl ArchiveSource for DecoderWorker {
         }
         Ok(data)
     }
-    fn revision_sha256(&mut self) -> Result<[u8; 32]> {
-        // A revision check is an empty success frame. A payload is a broken worker.
+    fn ensure_unchanged(&mut self) -> Result<()> {
+        // The child checks the source stamp. A payload on this empty request
+        // is a broken worker.
         let payload = self.exchange(b"null")?;
         if !payload.is_empty() {
             self.stop();
             return Err("worker revision response was not empty".into());
         }
+        Ok(())
+    }
+    fn revision_sha256(&mut self) -> Result<[u8; 32]> {
+        self.ensure_unchanged()?;
         Ok(self.revision)
     }
 }
 impl Drop for DecoderWorker {
     fn drop(&mut self) {
         self.stop();
-        // Closing the receiver before joining unblocks a producer that filled
-        // the single bounded response slot.
+        // Wake a reader blocked in poll, then drop the reply slot so a reader
+        // blocked in send can finish. Both happen before join.
+        self.stdout_shutdown.take();
         let (_, empty) = mpsc::channel();
         let old = std::mem::replace(&mut self.replies, empty);
         drop(old);
         if let Some(reader) = self.reader.take() {
-            // The group kill normally closes stdout at once. A descendant that
-            // left the group could still hold it; then detach rather than let
-            // Drop (and an unmount) hang on the blocked read.
-            let deadline = Instant::now() + READER_JOIN;
-            while !reader.is_finished() && Instant::now() < deadline {
-                thread::sleep(POLL);
-            }
-            if reader.is_finished() {
-                let _ = reader.join();
+            let _ = reader.join();
+        }
+    }
+}
+
+/// Read length-prefixed frames until stdout reaches EOF or `shutdown` closes.
+///
+/// Stdout is nonblocking and polled with the shutdown pipe, so a descendant
+/// that left the process group and still holds the write end cannot keep this
+/// thread blocked after `Drop`.
+fn read_stdout(
+    stdout: std::process::ChildStdout,
+    shutdown: io::PipeReader,
+    send: mpsc::SyncSender<io::Result<Vec<u8>>>,
+) {
+    #[cfg(not(unix))]
+    {
+        let _ = shutdown;
+        let mut stdout = stdout;
+        loop {
+            let reply = frame_read(&mut stdout, MAX_RESPONSE);
+            let failed = reply.is_err();
+            if send.send(reply).is_err() || failed {
+                break;
             }
         }
     }
+    #[cfg(unix)]
+    {
+        use std::io::ErrorKind;
+        use std::os::fd::AsRawFd;
+        let out_fd = stdout.as_raw_fd();
+        let stop_fd = shutdown.as_raw_fd();
+        unsafe {
+            let flags = libc::fcntl(out_fd, libc::F_GETFL);
+            if flags < 0 || libc::fcntl(out_fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+                let _ = send.send(Err(io::Error::other(
+                    "cannot make worker stdout nonblocking",
+                )));
+                return;
+            }
+        }
+        let mut pending = Vec::new();
+        let mut tmp = [0u8; 64 * 1024];
+        loop {
+            let mut fds = [
+                libc::pollfd {
+                    fd: out_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: stop_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+            if ready < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == ErrorKind::Interrupted {
+                    continue;
+                }
+                let _ = send.send(Err(err));
+                return;
+            }
+            if fds[1].revents != 0 {
+                return;
+            }
+            if fds[0].revents == 0 {
+                continue;
+            }
+            loop {
+                let n = unsafe { libc::read(out_fd, tmp.as_mut_ptr().cast(), tmp.len()) };
+                if n < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == ErrorKind::Interrupted {
+                        continue;
+                    }
+                    if err.kind() == ErrorKind::WouldBlock {
+                        break;
+                    }
+                    let _ = send.send(Err(err));
+                    return;
+                }
+                if n == 0 {
+                    if !pending.is_empty() {
+                        let _ = send.send(Err(io::Error::new(
+                            ErrorKind::UnexpectedEof,
+                            "truncated worker frame",
+                        )));
+                    }
+                    return;
+                }
+                pending.extend_from_slice(&tmp[..n as usize]);
+                loop {
+                    match take_frame(&mut pending) {
+                        Ok(None) => break,
+                        Ok(Some(frame)) => {
+                            if send.send(Ok(frame)).is_err() {
+                                return;
+                            }
+                        }
+                        Err(err) => {
+                            let _ = send.send(Err(err));
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `Ok(None)` when `buf` does not yet hold a whole frame.
+fn take_frame(buf: &mut Vec<u8>) -> io::Result<Option<Vec<u8>>> {
+    if buf.len() < 4 {
+        return Ok(None);
+    }
+    let length = u32::from_le_bytes(buf[..4].try_into().unwrap()) as usize;
+    if length > MAX_RESPONSE {
+        return Err(io::Error::other("worker frame exceeds limit"));
+    }
+    let total = 4 + length;
+    if buf.len() < total {
+        return Ok(None);
+    }
+    let frame: Vec<u8> = buf.drain(..total).skip(4).collect();
+    Ok(Some(frame))
 }
 #[cfg(target_os = "linux")]
 fn rss_bytes(pid: u32) -> Result<u64> {

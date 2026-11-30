@@ -136,7 +136,13 @@ pub trait ArchiveSource {
     fn read_range(&mut self, path: &str, offset: u64, length: usize) -> Result<Vec<u8>> {
         Ok(slice_range(self.read(path)?, offset, length))
     }
+    /// Full-content digest. Filesystem construction calls this once.
     fn revision_sha256(&mut self) -> Result<[u8; 32]>;
+    /// The opened source still matches that digest. This must not hash the payload.
+    fn ensure_unchanged(&mut self) -> Result<()> {
+        let _ = self.revision_sha256()?;
+        Ok(())
+    }
 }
 
 pub(crate) fn slice_range(mut data: Vec<u8>, offset: u64, length: usize) -> Vec<u8> {
@@ -695,6 +701,9 @@ impl ArchiveSource for Archive {
     }
     fn revision_sha256(&mut self) -> Result<[u8; 32]> {
         Archive::revision_sha256(self)
+    }
+    fn ensure_unchanged(&mut self) -> Result<()> {
+        Archive::ensure_source_unchanged(self)
     }
 }
 
