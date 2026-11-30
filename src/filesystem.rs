@@ -3,7 +3,7 @@
 //! This is not a complete POSIX inode/handle or writable mount implementation.
 use crate::{
     archive::{ArchiveSource, validate_archive_path},
-    save::{Entry, MAX_BYTES, Occupancy, Store},
+    save::{MAX_BYTES, Occupancy, Store, UpperSpan},
 };
 #[cfg(test)]
 use std::cell::Cell;
@@ -162,7 +162,10 @@ impl<S: ArchiveSource> Filesystem<S> {
     }
     fn explicit_dir(&self, key: &str) -> bool {
         matches!(self.lower.get(key), Some(None))
-            || self.upper.as_ref().is_some_and(|(_, prefix)| prefix == key)
+            || self
+                .upper
+                .as_ref()
+                .is_some_and(|(_, prefix)| prefix == key || prefix.starts_with(&format!("{key}/")))
     }
     fn has_visible_descendant(&self, key: &str) -> Result<bool> {
         let prefix = format!("{key}/");
@@ -289,21 +292,17 @@ impl<S: ArchiveSource> Filesystem<S> {
         if self.metadata(key)?.directory {
             return Err("is a directory".into());
         }
-        let data = if let Some((upper, prefix)) = &self.upper
-            && key.starts_with(&format!("{prefix}/"))
-        {
-            match upper.lookup(key).map_err(|e| e.to_string())? {
-                Some(Entry::Data(data)) => data,
-                Some(Entry::Deleted) => return Err("file not found".into()),
-                None => return self.source.read_range(key, offset, length),
+        if let Some((upper, _)) = self.under_save(key) {
+            match upper
+                .read_span(key, offset, length)
+                .map_err(|e| e.to_string())?
+            {
+                UpperSpan::Copied(data) => return Ok(data),
+                UpperSpan::Deleted => return Err("file not found".into()),
+                UpperSpan::Missing => {}
             }
-        } else {
-            return self.source.read_range(key, offset, length);
-        };
-        if data.len() > 16 * 1024 * 1024 {
-            return Err("source response exceeds limit".into());
         }
-        Ok(crate::archive::slice_range(data, offset, length))
+        self.source.read_range(key, offset, length)
     }
     fn writable(&self, path: &str) -> Result<()> {
         let (_, prefix) = self.upper.as_ref().ok_or("read-only filesystem")?;
@@ -631,5 +630,71 @@ mod tests {
             assert!(fs.readdir("/").unwrap().contains(&"game".to_string()));
         }
         assert_eq!(fs.lower.clones.get(), 0, "lookup cloned the namespace");
+    }
+
+    #[test]
+    fn ranged_upper_read_copies_only_the_requested_span() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = dir.path().join("upper.wal");
+        let payload = vec![9u8; 64 * 1024];
+        {
+            let mut store = Store::open(&wal).unwrap();
+            store.bind_archive([42; 32]).unwrap();
+            store.put("game/save/slot", &payload).unwrap();
+            store.delete("game/save/gone").unwrap();
+        }
+        let mut lower = BTreeMap::new();
+        lower.insert("game/save/gone".into(), b"lower-gone".to_vec());
+        lower.insert("game/save/only-lower".into(), b"from-lower".to_vec());
+        let mut fs = Filesystem::readonly(Synthetic(lower))
+            .unwrap()
+            .with_upper(Store::open(&wal).unwrap(), "game/save")
+            .unwrap();
+        let before = fs.upper.as_ref().unwrap().0.payload_bytes_copied();
+        let part = fs.read_at("game/save/slot", 100, 4096).unwrap();
+        assert_eq!(part, payload[100..100 + 4096]);
+        let copied = fs.upper.as_ref().unwrap().0.payload_bytes_copied() - before;
+        assert!(
+            copied <= 4096,
+            "a 4096-byte read copied {copied} bytes of a {} byte save",
+            payload.len()
+        );
+        assert_eq!(copied, part.len());
+        let again = fs.upper.as_ref().unwrap().0.payload_bytes_copied();
+        assert!(fs.read_at("game/save/gone", 0, 16).is_err());
+        assert_eq!(
+            fs.upper.as_ref().unwrap().0.payload_bytes_copied(),
+            again,
+            "a tombstone copied payload bytes"
+        );
+        assert_eq!(
+            fs.read_at("game/save/only-lower", 0, 16).unwrap(),
+            b"from-lower"
+        );
+        assert_eq!(
+            fs.upper.as_ref().unwrap().0.payload_bytes_copied(),
+            again,
+            "a lower fallback copied Upper payload bytes"
+        );
+    }
+
+    #[test]
+    fn nested_save_prefix_ancestors_are_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = dir.path().join("upper.wal");
+        {
+            let mut store = Store::open(&wal).unwrap();
+            store.bind_archive([42; 32]).unwrap();
+        }
+        let mut fs = Filesystem::readonly(Synthetic(BTreeMap::new()))
+            .unwrap()
+            .with_upper(Store::open(&wal).unwrap(), "a/b/c")
+            .unwrap();
+        assert!(fs.readdir("/").unwrap().contains(&"a".to_string()));
+        assert!(fs.metadata("a").unwrap().directory);
+        assert!(fs.readdir("a").unwrap().contains(&"b".to_string()));
+        assert!(fs.metadata("a/b").unwrap().directory);
+        assert!(fs.metadata("a/b/c").unwrap().directory);
+        assert!(fs.metadata("a/b/c/missing").is_err());
     }
 }

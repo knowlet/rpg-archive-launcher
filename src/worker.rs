@@ -549,7 +549,12 @@ impl ArchiveSource for DecoderWorker {
         Ok(data)
     }
     fn revision_sha256(&mut self) -> Result<[u8; 32]> {
-        self.exchange(b"null")?;
+        // A revision check is an empty success frame. A payload is a broken worker.
+        let payload = self.exchange(b"null")?;
+        if !payload.is_empty() {
+            self.stop();
+            return Err("worker revision response was not empty".into());
+        }
         Ok(self.revision)
     }
 }

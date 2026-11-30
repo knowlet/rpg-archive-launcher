@@ -39,6 +39,14 @@ pub(crate) enum Occupancy {
     Deleted,
 }
 
+/// A ranged Upper read. `Copied` holds only the requested span.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum UpperSpan {
+    Missing,
+    Deleted,
+    Copied(Vec<u8>),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Binding {
     game_id: [u8; 16],
@@ -375,6 +383,23 @@ impl Store {
                 .fetch_add(bytes.len(), std::sync::atomic::Ordering::Relaxed);
         }
         Ok(found)
+    }
+
+    /// Copy only `length` bytes from `offset`. Does not clone the rest of the entry.
+    pub(crate) fn read_span(&self, key: &str, offset: u64, length: usize) -> io::Result<UpperSpan> {
+        self.ensure_healthy()?;
+        validate_key(key)?;
+        match self.entries.get(key) {
+            None => Ok(UpperSpan::Missing),
+            Some(Entry::Deleted) => Ok(UpperSpan::Deleted),
+            Some(Entry::Data(bytes)) => {
+                let copied = crate::archive::copy_span(bytes, offset, length);
+                #[cfg(test)]
+                self.copied_payload_bytes
+                    .fetch_add(copied.len(), std::sync::atomic::Ordering::Relaxed);
+                Ok(UpperSpan::Copied(copied))
+            }
+        }
     }
 
     /// File length or tombstone without cloning the payload.

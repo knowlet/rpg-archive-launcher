@@ -242,3 +242,37 @@ write_frame(b"\x00ok")
     let again = source.read_range("a.txt", 0, 4).unwrap_err();
     assert!(again.contains("unavailable"), "{again}");
 }
+
+#[test]
+fn revision_reply_with_a_payload_retires_the_worker() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let fake = dir.path().join("revision-worker");
+    fs::write(
+        &fake,
+        r#"#!/usr/bin/python3
+import json, struct, sys
+def read_frame():
+    header = sys.stdin.buffer.read(4)
+    if len(header) < 4:
+        return b""
+    n = struct.unpack("<I", header)[0]
+    return sys.stdin.buffer.read(n)
+def write_frame(payload: bytes):
+    sys.stdout.buffer.write(struct.pack("<I", len(payload)) + payload)
+    sys.stdout.buffer.flush()
+read_frame()
+body = json.dumps([[["a.txt", 4]], [0] * 32]).encode()
+write_frame(b"\x00" + body)
+read_frame()
+write_frame(b"\x00not-empty")
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut source = DecoderWorker::spawn(&fake, Path::new("ignored"), "").unwrap();
+    let error = source.revision_sha256().unwrap_err();
+    assert!(error.contains("not empty"), "{error}");
+    let again = source.read_range("a.txt", 0, 4).unwrap_err();
+    assert!(again.contains("unavailable"), "{again}");
+}

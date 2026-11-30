@@ -150,7 +150,7 @@ pub(crate) fn slice_range(mut data: Vec<u8>, offset: u64, length: usize) -> Vec<
     data
 }
 
-fn copy_span(bytes: &[u8], offset: u64, length: usize) -> Vec<u8> {
+pub(crate) fn copy_span(bytes: &[u8], offset: u64, length: usize) -> Vec<u8> {
     if length == 0 || offset >= bytes.len() as u64 {
         return Vec::new();
     }
