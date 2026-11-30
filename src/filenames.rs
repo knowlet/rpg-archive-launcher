@@ -4,10 +4,12 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use unicode_normalization::UnicodeNormalization;
 
-/// Same order of magnitude as the filesystem metadata budget. A trie stores
-/// each path component once, and this cap rejects a map that still grows
-/// past the names the filesystem already accepted.
+/// Same order of magnitude as the filesystem metadata budget.
 const NAME_BUDGET: usize = 4 * 1024 * 1024;
+/// Each node owns a child map. This admits the 16,384-entry archive cap with
+/// several ancestors, and rejects a million short components that would still
+/// fit in [`NAME_BUDGET`].
+const MAX_TRIE_NODES: usize = 65_536;
 
 #[derive(Debug)]
 struct Node {
@@ -42,6 +44,7 @@ impl Node {
 pub struct NameMap {
     root: Node,
     stored_bytes: usize,
+    nodes: usize,
     normalizing: bool,
 }
 
@@ -56,6 +59,7 @@ impl NameMap {
         Self {
             root: Node::new(String::new()),
             stored_bytes: 0,
+            nodes: 0,
             normalizing: false,
         }
     }
@@ -75,6 +79,7 @@ impl NameMap {
         let mut map = Self {
             root: Node::new(String::new()),
             stored_bytes: 0,
+            nodes: 0,
             normalizing: true,
         };
         for path in paths {
@@ -85,6 +90,7 @@ impl NameMap {
 
     fn insert_path(&mut self, path: &str) -> Result<(), String> {
         let mut stored = self.stored_bytes;
+        let mut nodes = self.nodes;
         {
             let mut node = &mut self.root;
             for component in path.split('/') {
@@ -100,9 +106,11 @@ impl NameMap {
                         ));
                     }
                 } else {
-                    let extra = nfc.len().saturating_add(component.len());
-                    stored = stored.saturating_add(extra);
-                    if stored > NAME_BUDGET {
+                    stored = stored
+                        .saturating_add(nfc.len())
+                        .saturating_add(component.len());
+                    nodes = nodes.saturating_add(1);
+                    if stored > NAME_BUDGET || nodes > MAX_TRIE_NODES {
                         return Err("mount filename map exceeds metadata budget".into());
                     }
                     node.children
@@ -112,6 +120,7 @@ impl NameMap {
             }
         }
         self.stored_bytes = stored;
+        self.nodes = nodes;
         Ok(())
     }
 
@@ -219,5 +228,26 @@ mod tests {
             assert_eq!(map.original_path(&decomposed).as_ref(), decomposed.as_str());
             assert_eq!(map.retained_string_bytes(), 0);
         }
+    }
+
+    #[test]
+    fn many_short_components_exceed_the_node_budget() {
+        let paths: Vec<String> = (0..40_000).map(|i| format!("{i:05}/f")).collect();
+        let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+        let string_bytes: usize = refs.iter().map(|path| path.len()).sum();
+        assert!(string_bytes < NAME_BUDGET);
+        let built = NameMap::normalized(refs);
+        assert!(
+            built.is_err(),
+            "accepted {} short paths under the string budget",
+            paths.len()
+        );
+    }
+
+    #[test]
+    fn flat_archive_stays_within_the_node_budget() {
+        let paths: Vec<String> = (0..16_384).map(|i| format!("f{i:05}")).collect();
+        let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+        NameMap::normalized(refs).expect("16,384 files fit in the trie");
     }
 }

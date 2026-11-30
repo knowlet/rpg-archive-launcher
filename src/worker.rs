@@ -70,16 +70,38 @@ fn watch_supervisor_pidfd(fd: std::os::fd::RawFd) {
     });
 }
 
-/// macOS has no pidfd. `pid` was sent by the launcher before initialization.
+#[cfg(any(test, target_os = "macos"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SupervisorWatch {
+    /// The wait was interrupted or has not observed an exit yet.
+    Retry,
+    /// The supervisor exited, or the watch can no longer be maintained.
+    Exit,
+}
+
+/// `ready` is the `kevent`/`poll` result. An interrupted wait must be retried
+/// while the supervisor is alive; any other error ends the worker.
+#[cfg(any(test, target_os = "macos"))]
+fn supervisor_watch_action(ready: i32, interrupted: bool, parent_alive: bool) -> SupervisorWatch {
+    if ready > 0 || !parent_alive {
+        return SupervisorWatch::Exit;
+    }
+    if ready < 0 && !interrupted {
+        return SupervisorWatch::Exit;
+    }
+    SupervisorWatch::Retry
+}
+
+/// macOS has no pidfd. Register `NOTE_EXIT` before the caller acknowledges
+/// supervision, then block until that process exits.
 #[cfg(target_os = "macos")]
-fn watch_supervisor_pid(pid: libc::pid_t) {
-    thread::spawn(move || unsafe {
+fn arm_supervisor_kqueue(pid: libc::pid_t) -> io::Result<libc::c_int> {
+    unsafe {
         let queue = libc::kqueue();
         if queue < 0 {
-            libc::kill(libc::getpid(), libc::SIGKILL);
-            return;
+            return Err(io::Error::last_os_error());
         }
-        let mut change = libc::kevent {
+        let change = libc::kevent {
             ident: pid as libc::uintptr_t,
             filter: libc::EVFILT_PROC,
             flags: libc::EV_ADD | libc::EV_ENABLE,
@@ -87,11 +109,29 @@ fn watch_supervisor_pid(pid: libc::pid_t) {
             data: 0,
             udata: std::ptr::null_mut(),
         };
-        let ready = libc::kevent(queue, &change, 1, &mut change, 1, std::ptr::null());
-        if ready >= 0 || libc::kill(pid, 0) != 0 {
-            libc::kill(libc::getpid(), libc::SIGKILL);
+        let ready = libc::kevent(queue, &change, 1, std::ptr::null_mut(), 0, std::ptr::null());
+        if ready < 0 {
+            let err = io::Error::last_os_error();
+            libc::close(queue);
+            return Err(err);
         }
-    });
+        Ok(queue)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn await_supervisor_exit(queue: libc::c_int, pid: libc::pid_t) {
+    loop {
+        let mut event = unsafe { std::mem::zeroed() };
+        let ready =
+            unsafe { libc::kevent(queue, std::ptr::null(), 0, &mut event, 1, std::ptr::null()) };
+        let interrupted =
+            ready < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR);
+        let parent_alive = unsafe { libc::kill(pid, 0) } == 0;
+        if supervisor_watch_action(ready, interrupted, parent_alive) == SupervisorWatch::Exit {
+            unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
+        }
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -105,7 +145,9 @@ fn register_with_launcher() -> Result<()> {
         if n != 4 {
             return Err("launcher did not send its process id".into());
         }
-        watch_supervisor_pid(i32::from_ne_bytes(bytes));
+        let pid = i32::from_ne_bytes(bytes);
+        let queue = arm_supervisor_kqueue(pid).map_err(|e| e.to_string())?;
+        thread::spawn(move || await_supervisor_exit(queue, pid));
     }
     let byte = [1u8];
     let wrote = unsafe { libc::write(SUPERVISOR_ACK, byte.as_ptr().cast(), 1) };
@@ -126,6 +168,7 @@ fn open_pidfd(pid: libc::pid_t) -> io::Result<std::os::fd::OwnedFd> {
     Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd as _) })
 }
 
+#[cfg(unix)]
 struct Supervision {
     #[cfg(target_os = "linux")]
     pidfd: std::os::fd::OwnedFd,
@@ -133,25 +176,38 @@ struct Supervision {
     child: std::os::fd::OwnedFd,
 }
 
+#[cfg(unix)]
 fn prepare_supervision() -> Result<Supervision> {
-    use std::os::fd::{FromRawFd, OwnedFd};
+    prepare_supervision_for(unsafe { libc::getpid() })
+}
+
+#[cfg(unix)]
+fn prepare_supervision_for(pid: libc::pid_t) -> Result<Supervision> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     let mut ends = [0; 2];
     if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, ends.as_mut_ptr()) } != 0 {
         return Err(io::Error::last_os_error().to_string());
     }
-    for fd in ends {
+    // Own both ends before any later fallible call, so a pidfd failure
+    // cannot leak the pair.
+    let parent = unsafe { OwnedFd::from_raw_fd(ends[0]) };
+    let child = unsafe { OwnedFd::from_raw_fd(ends[1]) };
+    for fd in [parent.as_raw_fd(), child.as_raw_fd()] {
         unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
     }
     #[cfg(target_os = "linux")]
-    let pidfd = open_pidfd(unsafe { libc::getpid() }).map_err(|e| e.to_string())?;
+    let pidfd = open_pidfd(pid).map_err(|e| e.to_string())?;
+    #[cfg(not(target_os = "linux"))]
+    let _ = pid;
     Ok(Supervision {
         #[cfg(target_os = "linux")]
         pidfd,
-        parent: unsafe { OwnedFd::from_raw_fd(ends[0]) },
-        child: unsafe { OwnedFd::from_raw_fd(ends[1]) },
+        parent,
+        child,
     })
 }
 
+#[cfg(unix)]
 impl Supervision {
     fn install(&self, command: &mut Command) {
         use std::os::fd::AsRawFd;
@@ -209,6 +265,7 @@ fn write_all_fd(fd: std::os::fd::RawFd, mut bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn read_supervision_ack(fd: std::os::fd::RawFd) -> Result<()> {
     let start = Instant::now();
     let mut byte = [0u8; 1];
@@ -247,6 +304,7 @@ fn read_supervision_ack(fd: std::os::fd::RawFd) -> Result<()> {
     }
 }
 
+#[cfg(unix)]
 fn finish_failed_child(
     watch_stop: &std::sync::atomic::AtomicBool,
     watchdog: thread::JoinHandle<()>,
@@ -482,9 +540,23 @@ impl DecoderWorker {
         password: &str,
         supervise: bool,
     ) -> Result<Self> {
-        if !cfg!(any(target_os = "linux", target_os = "macos")) {
+        #[cfg(not(unix))]
+        {
+            let _ = (program, args, archive, password, supervise);
             return Err("decoder worker unsupported on this OS".into());
         }
+        #[cfg(unix)]
+        Self::spawn_unix(program, args, archive, password, supervise)
+    }
+
+    #[cfg(unix)]
+    fn spawn_unix(
+        program: &Path,
+        args: &[&OsStr],
+        archive: &Path,
+        password: &str,
+        supervise: bool,
+    ) -> Result<Self> {
         if password.len() > 4096 {
             return Err("password exceeds limit".into());
         }
@@ -1166,6 +1238,46 @@ mod tests {
         }
         unsafe { libc::kill(worker, libc::SIGKILL) };
         panic!("decoder {worker} kept running after its parent died");
+    }
+
+    #[test]
+    fn interrupted_supervisor_wait_is_retried() {
+        assert_eq!(
+            supervisor_watch_action(-1, true, true),
+            SupervisorWatch::Retry
+        );
+        assert_eq!(
+            supervisor_watch_action(-1, false, true),
+            SupervisorWatch::Exit
+        );
+        assert_eq!(
+            supervisor_watch_action(1, false, true),
+            SupervisorWatch::Exit
+        );
+        assert_eq!(
+            supervisor_watch_action(0, false, false),
+            SupervisorWatch::Exit
+        );
+        assert_eq!(
+            supervisor_watch_action(-1, true, false),
+            SupervisorWatch::Exit
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pidfd_failure_closes_the_socketpair() {
+        fn descriptors() -> usize {
+            std::fs::read_dir("/proc/self/fd").unwrap().count()
+        }
+        let before = descriptors();
+        let failed = prepare_supervision_for(-1);
+        assert!(failed.is_err(), "pidfd_open(-1) should fail");
+        assert_eq!(
+            descriptors(),
+            before,
+            "socketpair leaked after pidfd_open failed"
+        );
     }
 
     #[test]
