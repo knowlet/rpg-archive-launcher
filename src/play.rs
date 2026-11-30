@@ -2,8 +2,9 @@
 use crate::{
     archive::{Archive, Limits},
     repair::{
-        RepairReport, archive_relative_name, fix_mpp_color_index, fix_package_name, fix_plugins_js,
-        is_apple_double, remove_pixi_sourcemap, strip_achievement_calls_json,
+        RepairReport, archive_relative_name, corrected_previous_pixi_damage, fix_mpp_color_index,
+        fix_package_name, fix_plugins_js, is_apple_double, remove_pixi_sourcemap,
+        strip_achievement_calls_json,
     },
     runtime,
     save::Store,
@@ -304,7 +305,7 @@ pub fn apply_repairs(
         let Ok(text) = std::str::from_utf8(&original) else {
             continue;
         };
-        let (patched, count) = match kind {
+        let (mut patched, count) = match kind {
             RepairKind::Plugins => fix_plugins_js(text),
             RepairKind::Mpp => fix_mpp_color_index(text),
             RepairKind::Pixi => remove_pixi_sourcemap(text),
@@ -313,6 +314,17 @@ pub fn apply_repairs(
             RepairKind::Plugins => report.plugins_greenworks_disabled += count,
             RepairKind::Mpp => report.mpp_color_index_moves += count,
             RepairKind::Pixi => report.pixi_sourcemap_strips += count,
+        }
+        if kind == RepairKind::Pixi
+            && let Some((corrected, archive_count)) =
+                restored_previous_pixi(overlay, &path, &original)?
+        {
+            // The persisted Upper text no longer contains the annotation, so count
+            // the strip on the archive member that supplied the replacement.
+            if patched == text {
+                report.pixi_sourcemap_strips += archive_count;
+            }
+            patched = corrected;
         }
         if patched.as_bytes() != original.as_slice() {
             overlay.replace_file(&path, patched.as_bytes())?;
@@ -345,6 +357,26 @@ fn read_repair_source(overlay: &mut Overlay, path: &str) -> Option<Vec<u8>> {
     }
 }
 
+/// Replace a live Upper Pixi entry when it is still the previous repair of the
+/// bound archive member and the corrected archive text differs.
+fn restored_previous_pixi(
+    overlay: &mut Overlay,
+    path: &str,
+    visible: &[u8],
+) -> Result<Option<(String, usize)>> {
+    let Some(upper) = overlay.live_upper_file(path)? else {
+        return Ok(None);
+    };
+    if upper.as_slice() != visible {
+        return Ok(None);
+    }
+    let Some(member) = overlay.archive_member(path)? else {
+        return Ok(None);
+    };
+    Ok(corrected_previous_pixi_damage(&upper, &member))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum RepairKind {
     Plugins,
     Mpp,
@@ -434,6 +466,106 @@ mod tests {
                 .unwrap()
                 .contains("activateAchievement('b')")
         );
+    }
+
+    fn replay(archive: &Path, wal: &Path) -> (Overlay, RepairReport) {
+        let opened = Archive::open_fixture(archive, "", Limits::default()).unwrap();
+        let names = opened.names();
+        let candidates = runtime::detect(&names);
+        let candidate = candidates.first().unwrap();
+        let game_root = effective_root(&candidate.root, &names);
+        let package_root = candidate.root.trim_end_matches('/').to_string();
+        let mut overlay = Overlay::new(opened, Store::open(wal).unwrap()).unwrap();
+        let report =
+            apply_repairs(&mut overlay, Some(&game_root), Some(&package_root), &names).unwrap();
+        (overlay, report)
+    }
+
+    #[test]
+    fn reopens_previous_pixi_damage_without_replacing_other_upper_bytes() {
+        let pixi = "Game/www/js/libs/pixi.js";
+        let save = "save/slot1.rpgsave";
+        let damaged = b"const example = \"\";\n";
+        let corrected = b"const example = \"//# sourceMappingURL=pixi.js.map\";\n";
+
+        let temp = tempfile::tempdir().unwrap();
+        let archive = fixture_archive(temp.path());
+        let archive_before = std::fs::read(&archive).unwrap();
+        let wal = temp.path().join("play.wal");
+        let mut opened = Archive::open_fixture(&archive, "", Limits::default()).unwrap();
+        let revision = opened.revision_sha256().unwrap();
+        drop(opened);
+        let mut store = Store::open(&wal).unwrap();
+        store.bind_archive(revision).unwrap();
+        store.put(pixi, damaged).unwrap();
+        store.put(save, b"player progress").unwrap();
+        drop(store);
+
+        let (mut overlay, report) = replay(&archive, &wal);
+        assert_eq!(overlay.read_file(pixi).unwrap(), corrected);
+        assert_eq!(report.pixi_sourcemap_strips, 1);
+        assert_eq!(overlay.read_file(save).unwrap(), b"player progress");
+        assert_eq!(std::fs::read(&archive).unwrap(), archive_before);
+        drop(overlay);
+        let wal_after = std::fs::read(&wal).unwrap();
+        let (mut overlay, report) = replay(&archive, &wal);
+        assert_eq!(report.pixi_sourcemap_strips, 0);
+        assert_eq!(overlay.read_file(pixi).unwrap(), corrected);
+        assert_eq!(overlay.read_file(save).unwrap(), b"player progress");
+        assert_eq!(std::fs::read(&wal).unwrap(), wal_after);
+
+        let edited = tempfile::tempdir().unwrap();
+        let archive = fixture_archive(edited.path());
+        let wal = edited.path().join("play.wal");
+        let mut opened = Archive::open_fixture(&archive, "", Limits::default()).unwrap();
+        let revision = opened.revision_sha256().unwrap();
+        drop(opened);
+        let mut store = Store::open(&wal).unwrap();
+        store.bind_archive(revision).unwrap();
+        store.put(pixi, b"const example = \"edited\";\n").unwrap();
+        store.put(save, b"keep save").unwrap();
+        drop(store);
+        let (mut overlay, report) = replay(&archive, &wal);
+        assert_eq!(
+            overlay.read_file(pixi).unwrap(),
+            b"const example = \"edited\";\n"
+        );
+        assert_eq!(report.pixi_sourcemap_strips, 0);
+        assert_eq!(overlay.read_file(save).unwrap(), b"keep save");
+
+        let kept_edit = tempfile::tempdir().unwrap();
+        let archive = fixture_archive(kept_edit.path());
+        let wal = kept_edit.path().join("play.wal");
+        let mut opened = Archive::open_fixture(&archive, "", Limits::default()).unwrap();
+        let revision = opened.revision_sha256().unwrap();
+        drop(opened);
+        let mut store = Store::open(&wal).unwrap();
+        store.bind_archive(revision).unwrap();
+        store
+            .put(
+                pixi,
+                b"const example = \"edited\";\n//# sourceMappingURL=pixi.js.map\n",
+            )
+            .unwrap();
+        drop(store);
+        let (mut overlay, _) = replay(&archive, &wal);
+        assert_eq!(
+            overlay.read_file(pixi).unwrap(),
+            b"const example = \"edited\";\n"
+        );
+
+        let removed = tempfile::tempdir().unwrap();
+        let archive = fixture_archive(removed.path());
+        let wal = removed.path().join("play.wal");
+        let mut opened = Archive::open_fixture(&archive, "", Limits::default()).unwrap();
+        let revision = opened.revision_sha256().unwrap();
+        drop(opened);
+        let mut store = Store::open(&wal).unwrap();
+        store.bind_archive(revision).unwrap();
+        store.delete(pixi).unwrap();
+        drop(store);
+        let (mut overlay, _) = replay(&archive, &wal);
+        assert!(overlay.try_read_file(pixi).unwrap().is_none());
     }
 
     #[test]

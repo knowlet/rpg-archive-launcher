@@ -110,6 +110,29 @@ impl Overlay {
         self.contents(path, file_limit(path, None))
     }
 
+    /// Live Upper bytes. Tombstones and archive-only paths are `Ok(None)`.
+    pub(crate) fn live_upper_file(&self, path: &str) -> Result<Option<Vec<u8>>> {
+        Self::validate(path)?;
+        self.upper.get(path).map_err(|e| e.to_string())
+    }
+
+    /// Bound archive member, ignoring Upper data and tombstones.
+    pub(crate) fn archive_member(&mut self, path: &str) -> Result<Option<Vec<u8>>> {
+        Self::validate(path)?;
+        let Some(size) = self.archive.file_size(path) else {
+            return Ok(None);
+        };
+        let limit = file_limit(path, None);
+        if size > limit as u64 {
+            return Err("file exceeds bounded Overlay buffer limit".into());
+        }
+        let data = self.archive.read(path)?;
+        if data.len() > limit {
+            return Err("file exceeds bounded Overlay buffer limit".into());
+        }
+        Ok(Some(data))
+    }
+
     /// Replace the visible contents of an existing file in Upper.
     pub fn replace_file(&mut self, path: &str, data: &[u8]) -> Result<()> {
         Self::validate(path)?;
