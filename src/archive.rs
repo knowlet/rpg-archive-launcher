@@ -120,6 +120,8 @@ pub struct Archive {
     index: BTreeMap<String, usize>,
     explicit_directories: HashSet<String>,
     cache: Option<(String, Vec<u8>)>,
+    /// Bytes of earlier solid-block members discarded while reading a later one.
+    solid_discarded_bytes: u64,
 }
 
 /// Strict portable relative path policy. No URL decoding is performed here.
@@ -370,6 +372,7 @@ impl Archive {
             index,
             explicit_directories,
             cache: None,
+            solid_discarded_bytes: 0,
         })
     }
 
@@ -498,6 +501,7 @@ impl Archive {
             );
         }
         let mut output = None;
+        let mut discarded_preceding = 0u64;
         BlockDecoder::new(1, block, &self.metadata, &self.password, &mut self.source)
             .for_each_entries(&mut |entry, reader| {
                 if entry.name != name {
@@ -506,6 +510,7 @@ impl Archive {
                     if discarded != entry.size {
                         return Err(sevenz_rust2::Error::Other("truncated solid member".into()));
                     }
+                    discarded_preceding += discarded;
                     return Ok(true);
                 }
                 let mut bytes = Vec::new();
@@ -526,11 +531,19 @@ impl Archive {
                 Ok(!target_has_crc)
             })
             .map_err(|e| format!("archive decode: {e}"))?;
+        self.solid_discarded_bytes = self
+            .solid_discarded_bytes
+            .saturating_add(discarded_preceding);
         let output = output.ok_or("entry missing from block")?;
         if size <= self.limits.max_cache_bytes {
             self.cache = Some((name.to_owned(), output.clone()));
         }
         Ok(output)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn solid_discarded_bytes(&self) -> u64 {
+        self.solid_discarded_bytes
     }
 }
 

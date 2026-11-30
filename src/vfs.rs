@@ -135,6 +135,37 @@ impl Overlay {
 
     /// Replace the visible contents of an existing file in Upper.
     pub fn replace_file(&mut self, path: &str, data: &[u8]) -> Result<()> {
+        self.write_upper(path, data, false)
+    }
+
+    /// Replace an existing file and record that the current repair produced it,
+    /// in the same WAL frame as the bytes.
+    pub(crate) fn replace_current_repair(&mut self, path: &str, data: &[u8]) -> Result<()> {
+        self.write_upper(path, data, true)
+    }
+
+    /// The live Upper entry was produced by the current repair.
+    pub(crate) fn upper_is_current_repair(&self, path: &str) -> Result<bool> {
+        Self::validate(path)?;
+        self.upper
+            .is_current_repair(path)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Record that the live Upper bytes are already the current repair.
+    pub(crate) fn note_current_repair(&mut self, path: &str) -> Result<()> {
+        Self::validate(path)?;
+        self.upper
+            .note_current_repair(path)
+            .map_err(|e| e.to_string())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn solid_discarded_bytes(&self) -> u64 {
+        self.archive.solid_discarded_bytes()
+    }
+
+    fn write_upper(&mut self, path: &str, data: &[u8], current_repair: bool) -> Result<()> {
         Self::validate(path)?;
         let limit = file_limit(path, None);
         if data.len() > limit {
@@ -143,7 +174,12 @@ impl Overlay {
         if !self.exists(path)? {
             return Err("file not found".into());
         }
-        self.upper.put(path, data).map_err(|e| e.to_string())
+        let result = if current_repair {
+            self.upper.put_current_repair(path, data)
+        } else {
+            self.upper.put(path, data)
+        };
+        result.map_err(|e| e.to_string())
     }
 
     pub fn read_at(&mut self, path: &str, offset: u64, length: usize) -> Result<Vec<u8>> {

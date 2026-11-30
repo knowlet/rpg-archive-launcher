@@ -39,6 +39,7 @@ struct Binding {
 }
 
 type Changes = Vec<(String, Entry)>;
+type RepairMarks = Vec<(String, bool)>;
 
 pub struct Store {
     file: File,
@@ -48,6 +49,9 @@ pub struct Store {
     poisoned: bool,
     binding: Option<Binding>,
     has_records: bool,
+    /// Keys whose live bytes were written by the current Pixi repair. A later
+    /// plain put, delete, or rename clears the mark in that same record.
+    current_repair: BTreeSet<String>,
 }
 
 fn invalid(message: &str) -> io::Error {
@@ -174,6 +178,7 @@ impl Store {
                 poisoned: false,
                 binding: None,
                 has_records: false,
+                current_repair: BTreeSet::new(),
             };
             store.recover()?;
             Ok(store)
@@ -205,12 +210,13 @@ impl Store {
         Ok(game_id)
     }
 
-    fn decode_frame(&self, payload: &[u8]) -> io::Result<(Changes, Option<Binding>)> {
+    fn decode_frame(&self, payload: &[u8]) -> io::Result<(Changes, RepairMarks, Option<Binding>)> {
         if payload.first() == Some(&5) {
             if payload.len() != 49 || self.has_records || self.binding.is_some() {
                 return Err(invalid("invalid, duplicate, or misplaced archive binding"));
             }
             return Ok((
+                Vec::new(),
                 Vec::new(),
                 Some(Binding {
                     game_id: payload[1..17].try_into().unwrap(),
@@ -218,7 +224,8 @@ impl Store {
                 }),
             ));
         }
-        Ok((decode(payload, &self.entries)?, None))
+        let (changes, repair_marks) = decode(payload, &self.entries)?;
+        Ok((changes, repair_marks, None))
     }
 
     fn ensure_healthy(&self) -> io::Result<()> {
@@ -260,6 +267,13 @@ impl Store {
         })
     }
 
+    /// The live bytes of `key` were produced by the current repair.
+    pub fn is_current_repair(&self, key: &str) -> io::Result<bool> {
+        self.ensure_healthy()?;
+        validate_key(key)?;
+        Ok(self.current_repair.contains(key))
+    }
+
     pub fn put(&mut self, key: &str, bytes: &[u8]) -> io::Result<()> {
         validate_key(key)?;
         if bytes.len() > MAX_BYTES {
@@ -268,6 +282,31 @@ impl Store {
         let mut payload = vec![1];
         encode_key(&mut payload, key);
         payload.extend_from_slice(bytes);
+        self.commit(payload)
+    }
+
+    /// Store `bytes` and mark `key` as current-repair output in one WAL frame.
+    pub fn put_current_repair(&mut self, key: &str, bytes: &[u8]) -> io::Result<()> {
+        validate_key(key)?;
+        if bytes.len() > MAX_BYTES {
+            return Err(invalid("save exceeds 16 MiB limit"));
+        }
+        let mut payload = vec![6];
+        encode_key(&mut payload, key);
+        payload.extend_from_slice(bytes);
+        self.commit(payload)
+    }
+
+    /// Remember that the live bytes of `key` are already the current repair.
+    /// Does not copy those bytes into a new frame.
+    pub fn note_current_repair(&mut self, key: &str) -> io::Result<()> {
+        self.ensure_healthy()?;
+        validate_key(key)?;
+        if self.current_repair.contains(key) {
+            return Ok(());
+        }
+        let mut payload = vec![7];
+        encode_key(&mut payload, key);
         self.commit(payload)
     }
 
@@ -333,7 +372,7 @@ impl Store {
         {
             return Err(invalid("save WAL is full (256 MiB limit)"));
         }
-        let (changes, binding) = self.decode_frame(&payload)?;
+        let (changes, repair_marks, binding) = self.decode_frame(&payload)?;
         let size = self.check_size(&changes)?;
         self.check_namespace(&changes)?;
         self.poisoned = true;
@@ -344,6 +383,7 @@ impl Store {
         self.file.write_all(&payload)?;
         self.file.sync_all()?;
         self.apply_changes(changes);
+        self.apply_repair_marks(repair_marks);
         self.binding = binding.or(self.binding);
         self.has_records = true;
         self.live_bytes = size;
@@ -359,6 +399,16 @@ impl Store {
                 self.live_keys.remove(&key);
             }
             self.entries.insert(key, value);
+        }
+    }
+
+    fn apply_repair_marks(&mut self, marks: RepairMarks) {
+        for (key, current) in marks {
+            if current {
+                self.current_repair.insert(key);
+            } else {
+                self.current_repair.remove(&key);
+            }
         }
     }
 
@@ -439,10 +489,11 @@ impl Store {
             if checksum(&payload) != crc {
                 return Err(invalid("save frame checksum mismatch"));
             }
-            let (changes, binding) = self.decode_frame(&payload)?;
+            let (changes, repair_marks, binding) = self.decode_frame(&payload)?;
             self.live_bytes = self.check_size(&changes)?;
             self.check_namespace(&changes)?;
             self.apply_changes(changes);
+            self.apply_repair_marks(repair_marks);
             self.binding = binding.or(self.binding);
             self.has_records = true;
             offset += FRAME_HEADER as u64 + size as u64;
@@ -479,14 +530,26 @@ fn take_key<'a>(input: &mut &'a [u8]) -> io::Result<&'a str> {
     Ok(key)
 }
 
-fn decode(payload: &[u8], entries: &BTreeMap<String, Entry>) -> io::Result<Vec<(String, Entry)>> {
+fn decode(payload: &[u8], entries: &BTreeMap<String, Entry>) -> io::Result<(Changes, RepairMarks)> {
     let (&opcode, mut rest) = payload
         .split_first()
         .ok_or_else(|| invalid("empty save record"))?;
     let key = take_key(&mut rest)?.to_owned();
     match opcode {
-        1 => Ok(vec![(key, Entry::Data(rest.to_vec()))]),
-        2 if rest.is_empty() => Ok(vec![(key, Entry::Deleted)]),
+        1 => Ok((
+            vec![(key.clone(), Entry::Data(rest.to_vec()))],
+            vec![(key, false)],
+        )),
+        // Current-repair bytes and their mark share this frame.
+        6 => Ok((
+            vec![(key.clone(), Entry::Data(rest.to_vec()))],
+            vec![(key, true)],
+        )),
+        7 if rest.is_empty() => match entries.get(&key) {
+            Some(Entry::Data(_)) => Ok((Vec::new(), vec![(key, true)])),
+            _ => Err(invalid("repair note without live entry")),
+        },
+        2 if rest.is_empty() => Ok((vec![(key.clone(), Entry::Deleted)], vec![(key, false)])),
         3 => {
             let target = take_key(&mut rest)?.to_owned();
             if !rest.is_empty() || target == key {
@@ -496,17 +559,23 @@ fn decode(payload: &[u8], entries: &BTreeMap<String, Entry>) -> io::Result<Vec<(
                 Some(value @ Entry::Data(_)) => value.clone(),
                 _ => return Err(invalid("missing rename source")),
             };
-            Ok(vec![(key, Entry::Deleted), (target, value)])
+            Ok((
+                vec![(key.clone(), Entry::Deleted), (target.clone(), value)],
+                vec![(key, false), (target, false)],
+            ))
         }
         4 => {
             let target = take_key(&mut rest)?.to_owned();
             if target == key {
                 return Err(invalid("invalid copy-up rename record"));
             }
-            Ok(vec![
-                (key, Entry::Deleted),
-                (target, Entry::Data(rest.to_vec())),
-            ])
+            Ok((
+                vec![
+                    (key.clone(), Entry::Deleted),
+                    (target.clone(), Entry::Data(rest.to_vec())),
+                ],
+                vec![(key, false), (target, false)],
+            ))
         }
         _ => Err(invalid("invalid save opcode or trailing bytes")),
     }
@@ -580,6 +649,37 @@ mod tests {
         assert_eq!(s.get("save/b").unwrap(), Some(b"first".to_vec()));
         assert_eq!(s.lookup("archive-only").unwrap(), Some(Entry::Deleted));
         assert_eq!(s.lookup("absent").unwrap(), None);
+    }
+
+    #[test]
+    fn current_repair_put_shares_one_frame_with_its_mark() {
+        let temp = Temp::new();
+        let key = "js/libs/pixi.js";
+        let mut store = Store::open(temp.path()).unwrap();
+        store.put(key, b"old").unwrap();
+        let before = fs::metadata(temp.path()).unwrap().len();
+        let bytes = b"const example = \"\";\n";
+        store.put_current_repair(key, bytes).unwrap();
+        let payload = 1 + 4 + key.len() + bytes.len();
+        assert_eq!(
+            fs::metadata(temp.path()).unwrap().len() - before,
+            12 + payload as u64
+        );
+        assert!(store.is_current_repair(key).unwrap());
+        drop(store);
+        let mut store = Store::open(temp.path()).unwrap();
+        assert_eq!(store.get(key).unwrap().as_deref(), Some(bytes.as_slice()));
+        assert!(store.is_current_repair(key).unwrap());
+        store.put(key, b"user edit").unwrap();
+        assert!(!store.is_current_repair(key).unwrap());
+        let noted = fs::metadata(temp.path()).unwrap().len();
+        store.note_current_repair(key).unwrap();
+        assert!(store.is_current_repair(key).unwrap());
+        let with_note = fs::metadata(temp.path()).unwrap().len();
+        let note_payload = 1 + 4 + key.len();
+        assert_eq!(with_note - noted, 12 + note_payload as u64);
+        store.note_current_repair(key).unwrap();
+        assert_eq!(fs::metadata(temp.path()).unwrap().len(), with_note);
     }
 
     #[test]
