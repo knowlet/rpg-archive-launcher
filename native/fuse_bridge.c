@@ -121,8 +121,11 @@ static int bridge_flush(const char *path, struct fuse_file_info *fi) {
 }
 static int bridge_release(const char *path, struct fuse_file_info *fi) {
     (void)path;
-    struct rpg_context *ctx = rpg_context();
-    return ctx ? ctx->cb->release(ctx->state, fi->fh) : -EACCES;
+    /* Linux FUSE_RELEASE carries a zero UID, not the caller's credentials.
+     * The handle was authorized at open; release only drops that handle. */
+    struct fuse_context *fuse = fuse_get_context();
+    struct rpg_context *ctx = fuse ? fuse->private_data : NULL;
+    return ctx ? ctx->cb->release(ctx->state, fi->fh) : -EIO;
 }
 int rpg_fuse_main(int argc, char **argv, void *state, const struct rpg_callbacks *cb) {
     struct rpg_context context = { state, cb };

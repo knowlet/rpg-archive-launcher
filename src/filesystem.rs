@@ -80,6 +80,10 @@ impl<S: ArchiveSource> Filesystem<S> {
             revision,
         })
     }
+    #[cfg(feature = "fuse")]
+    pub(crate) fn lower_paths(&self) -> impl Iterator<Item = &str> {
+        self.lower.map.keys().map(String::as_str)
+    }
     /// Explicitly enable only a save subtree, with a separate local WAL.
     /// The caller must choose an existing game save directory; mounts remain RO.
     pub fn with_upper(mut self, mut store: Store, save_prefix: &str) -> Result<Self> {
@@ -137,7 +141,7 @@ impl<S: ArchiveSource> Filesystem<S> {
         // The digest was fixed at construction. Later calls only validate the
         // source stamp; hashing the archive here repeats the whole file on
         // every metadata lookup.
-        self.source.ensure_unchanged()
+        self.source.ensure_unchanged(&self.revision)
     }
     fn under_save(&self, key: &str) -> Option<(&Store, &str)> {
         let (upper, prefix) = self.upper.as_ref()?;
@@ -465,7 +469,7 @@ mod tests {
                 self.hashes += 1;
                 Ok([7; 32])
             }
-            fn ensure_unchanged(&mut self) -> Result<()> {
+            fn ensure_unchanged(&mut self, _: &[u8; 32]) -> Result<()> {
                 self.checks += 1;
                 Ok(())
             }
@@ -826,5 +830,36 @@ mod tests {
         assert!(fs.metadata("a/b").unwrap().directory);
         assert!(fs.metadata("a/b/c").unwrap().directory);
         assert!(fs.metadata("a/b/c/missing").is_err());
+    }
+
+    #[test]
+    fn changed_default_source_rejects_a_save_write() {
+        struct Flip {
+            digest: [u8; 32],
+        }
+        impl ArchiveSource for Flip {
+            fn entries(&self) -> Vec<(String, Option<u64>)> {
+                vec![("game/save/old".into(), Some(3))]
+            }
+            fn read(&mut self, _: &str) -> Result<Vec<u8>> {
+                Ok(b"old".to_vec())
+            }
+            fn revision_sha256(&mut self) -> Result<[u8; 32]> {
+                Ok(self.digest)
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let wal = dir.path().join("upper.wal");
+        let mut fs = Filesystem::readonly(Flip { digest: [9; 32] })
+            .unwrap()
+            .with_upper(Store::open(&wal).unwrap(), "game/save")
+            .unwrap();
+        fs.source.digest = [8; 32];
+        let error = fs.put_save("game/save/fresh", b"new").unwrap_err();
+        assert!(error.contains("revision changed"), "{error}");
+        drop(fs);
+        let mut store = Store::open(&wal).unwrap();
+        store.bind_archive([9; 32]).unwrap();
+        assert_eq!(store.lookup("game/save/fresh").unwrap(), None);
     }
 }

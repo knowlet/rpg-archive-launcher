@@ -39,8 +39,14 @@ with tempfile.TemporaryDirectory(prefix='rpg-mount-') as temporary:
                     assert error.errno in (errno.EROFS,errno.EACCES), error
                 else:
                     raise AssertionError('Read-only mount allowed a write')
+            # Linux FUSE_RELEASE has no caller UID. A non-root mount must still
+            # drop the handle, or the 1,025th open fails with EMFILE.
+            probe = mount/'MV 遊戲'/'data'/'probe.json'
+            for _ in range(1025):
+                with probe.open('rb') as opened:
+                    assert opened.read() == b'{"fixture":"synthetic"}'
             assert archive.read_bytes() == original
-            print('PASS: real Linux read-only mount, MV/MZ fixture reads, rejected write, unchanged source')
+            print('PASS: real Linux read-only mount, MV/MZ fixture reads, rejected write, 1025 open/close cycles, unchanged source')
         finally:
             if os.path.ismount(mount):
                 subprocess.run([unmount,'-u',str(mount)],check=True)

@@ -37,6 +37,49 @@ impl WorkerPermit {
         }
     }
 }
+/// Terminate this process if `parent` exits. Linux uses `PR_SET_PDEATHSIG`.
+/// macOS blocks in `kqueue` until that process exits. Either path runs while
+/// archive parsing or decoding is in progress on another thread or the signal.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn install_parent_exit_kill() {
+    let parent = unsafe { libc::getppid() };
+    #[cfg(target_os = "linux")]
+    unsafe {
+        if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong) != 0
+            || libc::getppid() != parent
+        {
+            libc::kill(libc::getpid(), libc::SIGKILL);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        thread::spawn(move || unsafe {
+            let queue = libc::kqueue();
+            if queue < 0 {
+                libc::kill(libc::getpid(), libc::SIGKILL);
+                return;
+            }
+            let mut change = libc::kevent {
+                ident: parent as libc::uintptr_t,
+                filter: libc::EVFILT_PROC,
+                flags: libc::EV_ADD | libc::EV_ENABLE,
+                fflags: libc::NOTE_EXIT,
+                data: 0,
+                udata: std::ptr::null_mut(),
+            };
+            if libc::getppid() != parent {
+                libc::kill(libc::getpid(), libc::SIGKILL);
+                return;
+            }
+            let ready = libc::kevent(queue, &change, 1, &mut change, 1, std::ptr::null());
+            if ready >= 0 || libc::getppid() != parent {
+                libc::kill(libc::getpid(), libc::SIGKILL);
+            }
+        });
+    }
+    let _ = parent;
+}
+
 fn frame_read(input: &mut impl Read, maximum: usize) -> io::Result<Vec<u8>> {
     let mut header = [0; 4];
     input.read_exact(&mut header)?;
@@ -84,6 +127,9 @@ pub fn serve() -> Result<()> {
     return Err("decoder worker unsupported on this OS".into());
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
+        // The launcher's watchdog dies with the launcher. This process must
+        // stop itself, including mid-decode, when that parent is gone.
+        install_parent_exit_kill();
         crate::isolation::install_worker_limits().map_err(|e| e.to_string())?;
         let permit = WorkerPermit { _private: () };
         let mut input = io::stdin().lock();
@@ -566,7 +612,7 @@ impl ArchiveSource for DecoderWorker {
         }
         Ok(data)
     }
-    fn ensure_unchanged(&mut self) -> Result<()> {
+    fn ensure_unchanged(&mut self, _: &[u8; 32]) -> Result<()> {
         // The child checks the source stamp. A payload on this empty request
         // is a broken worker.
         let payload = self.exchange(b"null")?;
@@ -577,8 +623,9 @@ impl ArchiveSource for DecoderWorker {
         Ok(())
     }
     fn revision_sha256(&mut self) -> Result<[u8; 32]> {
-        self.ensure_unchanged()?;
-        Ok(self.revision)
+        let revision = self.revision;
+        self.ensure_unchanged(&revision)?;
+        Ok(revision)
     }
 }
 impl Drop for DecoderWorker {
@@ -862,5 +909,61 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         panic!("group {pgid} still had a zombie after the background reaper");
+    }
+
+    /// A decode does not poll stdin. Parent death must still end the process
+    /// while it is blocked in that work.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn parent_death_stops_a_blocked_decoder() {
+        let mut notify = [0; 2];
+        assert_eq!(unsafe { libc::pipe(notify.as_mut_ptr()) }, 0);
+        let supervisor = unsafe { libc::fork() };
+        assert!(supervisor >= 0);
+        if supervisor == 0 {
+            let worker = unsafe { libc::fork() };
+            if worker == 0 {
+                install_parent_exit_kill();
+                let id = (unsafe { libc::getpid() } as i32).to_ne_bytes();
+                unsafe {
+                    libc::write(notify[1], id.as_ptr().cast(), id.len());
+                    libc::close(notify[0]);
+                    libc::close(notify[1]);
+                    loop {
+                        libc::pause();
+                    }
+                }
+            }
+            unsafe {
+                libc::close(notify[0]);
+                libc::close(notify[1]);
+                loop {
+                    libc::pause();
+                }
+            }
+        }
+        unsafe { libc::close(notify[1]) };
+        let mut bytes = [0u8; 4];
+        assert_eq!(
+            unsafe { libc::read(notify[0], bytes.as_mut_ptr().cast(), bytes.len()) },
+            4
+        );
+        unsafe { libc::close(notify[0]) };
+        let worker = i32::from_ne_bytes(bytes);
+        assert_eq!(unsafe { libc::kill(supervisor, libc::SIGKILL) }, 0);
+        let mut status = 0;
+        assert_eq!(
+            unsafe { libc::waitpid(supervisor, &mut status, 0) },
+            supervisor
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            if unsafe { libc::kill(worker, 0) } != 0 {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        unsafe { libc::kill(worker, libc::SIGKILL) };
+        panic!("decoder {worker} kept running after its parent died");
     }
 }

@@ -138,9 +138,12 @@ pub trait ArchiveSource {
     }
     /// Full-content digest. Filesystem construction calls this once.
     fn revision_sha256(&mut self) -> Result<[u8; 32]>;
-    /// The opened source still matches that digest. This must not hash the payload.
-    fn ensure_unchanged(&mut self) -> Result<()> {
-        let _ = self.revision_sha256()?;
+    /// The opened source still matches `captured`. The default compares a fresh
+    /// digest. Built-in sources override this with a stamp or worker check.
+    fn ensure_unchanged(&mut self, captured: &[u8; 32]) -> Result<()> {
+        if &self.revision_sha256()? != captured {
+            return Err("archive revision changed".into());
+        }
         Ok(())
     }
 }
@@ -702,7 +705,7 @@ impl ArchiveSource for Archive {
     fn revision_sha256(&mut self) -> Result<[u8; 32]> {
         Archive::revision_sha256(self)
     }
-    fn ensure_unchanged(&mut self) -> Result<()> {
+    fn ensure_unchanged(&mut self, _: &[u8; 32]) -> Result<()> {
         Archive::ensure_source_unchanged(self)
     }
 }

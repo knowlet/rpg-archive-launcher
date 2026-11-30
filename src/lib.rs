@@ -1,4 +1,5 @@
 pub mod archive;
+pub mod filenames;
 #[cfg(unix)]
 pub mod filesystem;
 pub mod fixture;

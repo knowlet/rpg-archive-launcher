@@ -1,6 +1,10 @@
 //! Single-threaded read-only libfuse2 adapter. Writable POSIX mounts deliberately
 //! remain unsupported; the independent Upper API is tested separately.
-use crate::{filesystem::Filesystem, worker::DecoderWorker};
+use crate::{
+    filenames::{self, NameMap},
+    filesystem::Filesystem,
+    worker::DecoderWorker,
+};
 use std::{
     collections::BTreeMap,
     ffi::{CStr, CString, c_char, c_int, c_void},
@@ -39,8 +43,12 @@ unsafe extern "C" {
 }
 struct State {
     fs: Filesystem<DecoderWorker>,
+    names: NameMap,
     handles: BTreeMap<u64, String>,
     next: u64,
+}
+fn archive_path(state: &State, fuse_path: &str) -> String {
+    state.names.original_path(fuse_path).into_owned()
 }
 fn errno(error: String) -> c_int {
     match error.as_str() {
@@ -75,10 +83,9 @@ unsafe extern "C" fn getattr(s: *mut c_void, p: *const c_char, out: *mut Metadat
         if out.is_null() {
             return Err(-libc::EINVAL);
         }
-        let m = unsafe { state(s)? }
-            .fs
-            .metadata(unsafe { path(p)? })
-            .map_err(errno)?;
+        let s = unsafe { state(s)? };
+        let p = archive_path(s, unsafe { path(p)? });
+        let m = s.fs.metadata(&p).map_err(errno)?;
         unsafe {
             *out = Metadata {
                 size: m.size,
@@ -96,11 +103,14 @@ unsafe extern "C" fn readdir(
     emit: Emit,
 ) -> c_int {
     boundary(|| {
-        let names = unsafe { state(s)? }
-            .fs
-            .readdir(unsafe { path(p)? })
-            .map_err(errno)?;
-        for name in [".".to_string(), "..".to_string()].into_iter().chain(names) {
+        let s = unsafe { state(s)? };
+        let dir = archive_path(s, unsafe { path(p)? });
+        let names = s.fs.readdir(&dir).map_err(errno)?;
+        for name in [".", ".."].into_iter().map(str::to_owned).chain(
+            names
+                .into_iter()
+                .map(|name| filenames::host_filename(&name)),
+        ) {
             let name = CString::new(name).map_err(|_| -libc::EINVAL)?;
             if unsafe { emit(out, name.as_ptr()) } != 0 {
                 break;
@@ -111,10 +121,9 @@ unsafe extern "C" fn readdir(
 }
 unsafe extern "C" fn access(s: *mut c_void, p: *const c_char, mask: c_int) -> c_int {
     boundary(|| {
-        let m = unsafe { state(s)? }
-            .fs
-            .metadata(unsafe { path(p)? })
-            .map_err(errno)?;
+        let s = unsafe { state(s)? };
+        let p = archive_path(s, unsafe { path(p)? });
+        let m = s.fs.metadata(&p).map_err(errno)?;
         if mask & libc::W_OK != 0 {
             return Err(-libc::EROFS);
         }
@@ -143,15 +152,15 @@ unsafe extern "C" fn open(
             return Err(-libc::EINVAL);
         }
         let s = unsafe { state(s)? };
-        let p = unsafe { path(p)? };
-        if s.fs.metadata(p).map_err(errno)?.directory {
+        let p = archive_path(s, unsafe { path(p)? });
+        if s.fs.metadata(&p).map_err(errno)?.directory {
             return Err(-libc::EISDIR);
         }
         if s.handles.len() >= 1024 {
             return Err(-libc::EMFILE);
         }
         s.next = s.next.checked_add(1).ok_or(-libc::EOVERFLOW)?;
-        s.handles.insert(s.next, p.into());
+        s.handles.insert(s.next, p);
         unsafe {
             *handle = s.next;
             *direct = 1;
@@ -256,8 +265,10 @@ pub fn readonly(
         .iter()
         .map(|s| s.as_ptr() as *mut c_char)
         .collect::<Vec<_>>();
+    let names = NameMap::from_paths(fs.lower_paths());
     let mut state = State {
         fs,
+        names,
         handles: BTreeMap::new(),
         next: 0,
     };
