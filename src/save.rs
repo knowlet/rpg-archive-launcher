@@ -72,12 +72,12 @@ pub struct Store {
     /// SHA-256 of the Upper bytes from before a provisional Pixi strip.
     /// The live bytes are the stripped result and the archive comparison is
     /// still pending. A later put, delete, rename, or finished repair clears it.
-    /// A put that replaces these bytes also records, in that same frame, that
-    /// legacy restoration no longer applies.
+    /// Clearing a digest that is actually pending ends legacy eligibility in
+    /// that same frame, whichever record type carries the clear.
     provisional: BTreeMap<String, [u8; 32]>,
-    /// Set when any current-repair mark has been committed for this binding.
-    /// A later plain put does not clear it, so legacy Pixi migration does not
-    /// run again after the marked bytes are edited.
+    /// Set when a current-repair mark is committed, or when a user write
+    /// supersedes a pending comparison. A later put, delete, or rename does
+    /// not clear it, so legacy Pixi migration does not run again.
     legacy_migration_done: bool,
     wal_limit: u64,
 }
@@ -515,7 +515,14 @@ impl Store {
                     self.provisional.insert(key, hash);
                 }
                 None => {
-                    self.provisional.remove(&key);
+                    // Opcode 1 frames from 182356c, and rename or delete frames,
+                    // carry no separate seal bit. The pending digest is still
+                    // set when this frame is applied, so the clear itself ends
+                    // legacy eligibility before the digest is dropped.
+                    if self.provisional.contains_key(&key) {
+                        self.legacy_migration_done = true;
+                        self.provisional.remove(&key);
+                    }
                 }
             }
         }
@@ -832,6 +839,17 @@ fn checksum(bytes: &[u8]) -> u32 {
     !crc
 }
 
+#[cfg(test)]
+pub(crate) fn append_frame_for_test(path: &Path, payload: &[u8]) -> io::Result<()> {
+    let mut file = OpenOptions::new().append(true).open(path)?;
+    file.write_all(&(payload.len() as u32).to_le_bytes())?;
+    file.write_all(&(!(payload.len() as u32)).to_le_bytes())?;
+    file.write_all(&checksum(payload).to_le_bytes())?;
+    file.write_all(payload)?;
+    file.sync_all()?;
+    Ok(())
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -1005,6 +1023,35 @@ mod tests {
         assert_eq!(store.pending_comparison(key).unwrap(), None);
         assert!(store.legacy_migration_done().unwrap());
         assert!(!store.is_current_repair(key).unwrap());
+    }
+
+    #[test]
+    fn move_over_a_pending_comparison_seals_legacy_migration() {
+        let temp = Temp::new();
+        let key = "js/libs/pixi.js";
+        let mut store = Store::open(temp.path()).unwrap();
+        store.put(key, b"stripped").unwrap();
+        store
+            .put_pending_comparison(key, b"stripped", [3; 32])
+            .unwrap();
+        store.put("other", b"x").unwrap();
+        store.delete("other").unwrap();
+        store.put("left", b"a").unwrap();
+        store.put("right", b"b").unwrap();
+        store.rename("left", "right").unwrap();
+        assert_eq!(store.pending_comparison(key).unwrap(), Some([3; 32]));
+        assert!(!store.legacy_migration_done().unwrap());
+        store.put("temp", b"user").unwrap();
+        store.move_data("temp", key, b"user").unwrap();
+        assert_eq!(store.get(key).unwrap().unwrap(), b"user");
+        assert!(store.pending_comparison(key).unwrap().is_none());
+        assert!(store.legacy_migration_done().unwrap());
+        assert!(!store.is_current_repair(key).unwrap());
+        drop(store);
+        let store = Store::open(temp.path()).unwrap();
+        assert_eq!(store.get(key).unwrap().unwrap(), b"user");
+        assert!(store.pending_comparison(key).unwrap().is_none());
+        assert!(store.legacy_migration_done().unwrap());
     }
 
     #[test]
