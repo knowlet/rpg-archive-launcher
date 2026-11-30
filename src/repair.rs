@@ -214,8 +214,8 @@ mod tests {
             assert_eq!(remove_pixi_sourcemap(&out), (out, 0));
         }
         assert_eq!(
-            remove_pixi_sourcemap("//# sourceMappingURL=pixi.js.map").1,
-            1
+            remove_pixi_sourcemap("//# sourceMappingURL=pixi.js.map"),
+            (String::new(), 1)
         );
     }
 
