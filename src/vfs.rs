@@ -152,12 +152,33 @@ impl Overlay {
             .map_err(|e| e.to_string())
     }
 
+    /// Legacy Pixi migration has already been committed for this archive binding.
+    pub(crate) fn legacy_migration_done(&self) -> Result<bool> {
+        self.upper
+            .legacy_migration_done()
+            .map_err(|e| e.to_string())
+    }
+
     /// Record that the live Upper bytes are already the current repair.
+    /// A metadata-only note that does not fit in the WAL leaves the mark unset
+    /// and returns `Ok`. Write and sync failures still fail.
     pub(crate) fn note_current_repair(&mut self, path: &str) -> Result<()> {
         Self::validate(path)?;
-        self.upper
-            .note_current_repair(path)
-            .map_err(|e| e.to_string())
+        match self.upper.note_current_repair(path) {
+            Ok(()) => Ok(()),
+            Err(error) if Store::is_unwritten_wal_full(&error) => Ok(()),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_wal_limit_for_test(&mut self, limit: u64) {
+        self.upper.set_wal_limit_for_test(limit);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wal_len_for_test(&self) -> Result<u64> {
+        self.upper.wal_len_for_test().map_err(|e| e.to_string())
     }
 
     #[cfg(test)]

@@ -299,8 +299,8 @@ pub fn apply_repairs(
         if !names.iter().any(|n| n == &path) {
             continue;
         }
-        // A finished Pixi decision is stored with the bytes. Later launches use
-        // Upper directly and do not decode the archive member again.
+        // Bytes produced by the current repair stay in Upper until the user
+        // edits them. Later launches do not decode the archive member again.
         if kind == RepairKind::Pixi && overlay.upper_is_current_repair(&path)? {
             continue;
         }
@@ -310,6 +310,20 @@ pub fn apply_repairs(
         let Ok(text) = std::str::from_utf8(&original) else {
             continue;
         };
+        // Legacy migration is once per archive binding. After it has been
+        // committed, an edit only loses a final annotation, even when the new
+        // bytes match the old repair output. That decision does not read the
+        // archive member.
+        if kind == RepairKind::Pixi && overlay.legacy_migration_done()? {
+            let (patched, count) = remove_pixi_sourcemap(text);
+            report.pixi_sourcemap_strips += count;
+            if patched.as_bytes() != original.as_slice() {
+                overlay.replace_current_repair(&path, patched.as_bytes())?;
+            } else {
+                overlay.note_current_repair(&path)?;
+            }
+            continue;
+        }
         let pixi_choice = if kind == RepairKind::Pixi {
             Some(pixi_archive_choice(overlay, &path, &original)?)
         } else {
@@ -331,7 +345,14 @@ pub fn apply_repairs(
         }
         let compared = matches!(
             pixi_choice,
-            Some(PixiArchiveChoice::RepairVisible { compared: true })
+            Some(PixiArchiveChoice::RepairVisible { compared: true, .. })
+        );
+        let provisional = matches!(
+            pixi_choice,
+            Some(PixiArchiveChoice::RepairVisible {
+                provisional: true,
+                ..
+            })
         );
         let (patched, count) = match kind {
             RepairKind::Plugins => fix_plugins_js(text),
@@ -344,7 +365,7 @@ pub fn apply_repairs(
             RepairKind::Pixi => report.pixi_sourcemap_strips += count,
         }
         if patched.as_bytes() != original.as_slice() {
-            if kind == RepairKind::Pixi {
+            if kind == RepairKind::Pixi && !provisional {
                 overlay.replace_current_repair(&path, patched.as_bytes())?;
             } else {
                 overlay.replace_file(&path, patched.as_bytes())?;
@@ -385,8 +406,10 @@ enum PixiArchiveChoice {
     Preserve,
     /// Replace the legacy repair output with the corrected archive text.
     Restore(String, usize),
-    /// Repair the visible script. `compared` is set when the archive member was read.
-    RepairVisible { compared: bool },
+    /// Repair the visible script.
+    /// `compared` is set after the archive member was read.
+    /// `provisional` is a failed read: do not record the result as the current repair.
+    RepairVisible { compared: bool, provisional: bool },
 }
 
 /// Compare a live Upper Pixi entry with the bound archive member.
@@ -397,18 +420,37 @@ fn pixi_archive_choice(
     visible: &[u8],
 ) -> Result<PixiArchiveChoice> {
     let Some(upper) = overlay.live_upper_file(path)? else {
-        return Ok(PixiArchiveChoice::RepairVisible { compared: false });
+        return Ok(PixiArchiveChoice::RepairVisible {
+            compared: false,
+            provisional: false,
+        });
     };
     if upper.as_slice() != visible {
-        return Ok(PixiArchiveChoice::RepairVisible { compared: false });
+        return Ok(PixiArchiveChoice::RepairVisible {
+            compared: false,
+            provisional: false,
+        });
     }
     let member = match overlay.archive_member(path) {
         Ok(Some(bytes)) => bytes,
-        Ok(None) => return Ok(PixiArchiveChoice::RepairVisible { compared: false }),
-        Err(_) => return Ok(PixiArchiveChoice::RepairVisible { compared: false }),
+        Ok(None) => {
+            return Ok(PixiArchiveChoice::RepairVisible {
+                compared: false,
+                provisional: false,
+            });
+        }
+        Err(_) => {
+            return Ok(PixiArchiveChoice::RepairVisible {
+                compared: false,
+                provisional: true,
+            });
+        }
     };
     let Ok(archive_text) = std::str::from_utf8(&member) else {
-        return Ok(PixiArchiveChoice::RepairVisible { compared: false });
+        return Ok(PixiArchiveChoice::RepairVisible {
+            compared: true,
+            provisional: false,
+        });
     };
     let (corrected, _) = remove_pixi_sourcemap(archive_text);
     if upper.as_slice() == corrected.as_bytes() {
@@ -417,7 +459,10 @@ fn pixi_archive_choice(
     if let Some((restored, count)) = corrected_previous_pixi_damage(&upper, &member) {
         return Ok(PixiArchiveChoice::Restore(restored, count));
     }
-    Ok(PixiArchiveChoice::RepairVisible { compared: true })
+    Ok(PixiArchiveChoice::RepairVisible {
+        compared: true,
+        provisional: false,
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -768,6 +813,177 @@ mod tests {
         let (mut overlay, report) = replay(&archive, &wal);
         assert_eq!(report.pixi_sourcemap_strips, 1);
         assert_eq!(overlay.read_file(pixi).unwrap(), b"a();\n");
+        assert!(!overlay.upper_is_current_repair(pixi).unwrap());
+        assert!(!overlay.legacy_migration_done().unwrap());
+        drop(overlay);
+        let wal_after = std::fs::read(&wal).unwrap();
+        let (mut overlay, report) = replay(&archive, &wal);
+        assert_eq!(report.pixi_sourcemap_strips, 0);
+        assert_eq!(overlay.read_file(pixi).unwrap(), b"a();\n");
+        assert!(!overlay.legacy_migration_done().unwrap());
+        assert_eq!(std::fs::read(&wal).unwrap(), wal_after);
+    }
+
+    #[test]
+    fn cleared_string_after_migration_is_not_restored() {
+        let pixi = "Game/www/js/libs/pixi.js";
+        let legacy = b"const example = \"\";\n";
+        let corrected = b"const example = \"//# sourceMappingURL=pixi.js.map\";\n";
+        let temp = tempfile::tempdir().unwrap();
+        let archive = fixture_archive(temp.path());
+        let wal = temp.path().join("play.wal");
+        seed_wal(&archive, &wal, &[(pixi, legacy)]);
+
+        let (mut overlay, report) = replay(&archive, &wal);
+        assert_eq!(report.pixi_sourcemap_strips, 1);
+        assert_eq!(overlay.read_file(pixi).unwrap(), corrected);
+        assert!(overlay.legacy_migration_done().unwrap());
+        overlay.replace_file(pixi, legacy).unwrap();
+        assert!(!overlay.upper_is_current_repair(pixi).unwrap());
+        assert!(overlay.legacy_migration_done().unwrap());
+        drop(overlay);
+
+        let (mut overlay, report) = replay(&archive, &wal);
+        assert_eq!(overlay.read_file(pixi).unwrap(), legacy);
+        assert_eq!(report.pixi_sourcemap_strips, 0);
+        drop(overlay);
+        let wal_after = std::fs::read(&wal).unwrap();
+        let (mut overlay, report) = replay(&archive, &wal);
+        assert_eq!(overlay.read_file(pixi).unwrap(), legacy);
+        assert_eq!(report.pixi_sourcemap_strips, 0);
+        assert_eq!(std::fs::read(&wal).unwrap(), wal_after);
+    }
+
+    fn minimal_pixi_archive(dir: &Path, member: &[u8]) -> PathBuf {
+        let archive = dir.join("game.7z");
+        let mut writer = ArchiveWriter::create(&archive).unwrap();
+        writer
+            .push_archive_entry(
+                ArchiveEntry::new_file("Game/package.json"),
+                Some(&br#"{"name":"game","main":"www/index.html"}"#[..]),
+            )
+            .unwrap();
+        writer
+            .push_archive_entry(
+                ArchiveEntry::new_file("Game/www/js/rpg_core.js"),
+                Some(&b"// mv core"[..]),
+            )
+            .unwrap();
+        writer
+            .push_archive_entry(
+                ArchiveEntry::new_file("Game/www/js/libs/pixi.js"),
+                Some(member),
+            )
+            .unwrap();
+        writer.finish().unwrap();
+        archive
+    }
+
+    fn open_repair(archive: &Path, wal: &Path) -> (Overlay, String, String, Vec<String>) {
+        let opened = Archive::open_fixture(archive, "", Limits::default()).unwrap();
+        let names = opened.names();
+        let candidates = runtime::detect(&names);
+        let candidate = candidates.first().unwrap();
+        let game_root = effective_root(&candidate.root, &names);
+        let package_root = candidate.root.trim_end_matches('/').to_string();
+        let overlay = Overlay::new(opened, Store::open(wal).unwrap()).unwrap();
+        (overlay, game_root, package_root, names)
+    }
+
+    #[test]
+    fn unchanged_pixi_note_does_not_block_play_when_wal_is_full() {
+        let pixi = "Game/www/js/libs/pixi.js";
+        let script = b"const example = \"edited\";\n";
+        let temp = tempfile::tempdir().unwrap();
+        let archive = minimal_pixi_archive(temp.path(), script);
+        let wal = temp.path().join("play.wal");
+        seed_wal(&archive, &wal, &[(pixi, script)]);
+        let (mut overlay, game_root, package_root, names) = open_repair(&archive, &wal);
+        let len = overlay.wal_len_for_test().unwrap();
+        let note_frame = 12 + 1 + 4 + pixi.len();
+        overlay.set_wal_limit_for_test(len + note_frame as u64 - 1);
+        let before = std::fs::read(&wal).unwrap();
+        let report =
+            apply_repairs(&mut overlay, Some(&game_root), Some(&package_root), &names).unwrap();
+        assert_eq!(report.pixi_sourcemap_strips, 0);
+        assert_eq!(overlay.read_file(pixi).unwrap(), script);
+        assert!(!overlay.upper_is_current_repair(pixi).unwrap());
+        assert!(!overlay.legacy_migration_done().unwrap());
+        assert_eq!(std::fs::read(&wal).unwrap(), before);
+    }
+
+    #[test]
+    fn pixi_byte_write_still_fails_when_wal_is_full() {
+        let pixi = "Game/www/js/libs/pixi.js";
+        let script = b"const example = \"edited\";\n//# sourceMappingURL=pixi.js.map\n";
+        let stripped = b"const example = \"edited\";\n";
+        let temp = tempfile::tempdir().unwrap();
+        let archive = minimal_pixi_archive(temp.path(), b"const example = \"keep\";\n");
+        let wal = temp.path().join("play.wal");
+        seed_wal(&archive, &wal, &[(pixi, script)]);
+        let (mut overlay, game_root, package_root, names) = open_repair(&archive, &wal);
+        let len = overlay.wal_len_for_test().unwrap();
+        let frame = 12 + 1 + 4 + pixi.len() + stripped.len();
+        overlay.set_wal_limit_for_test(len + frame as u64 - 1);
+        let before = std::fs::read(&wal).unwrap();
+        let error =
+            apply_repairs(&mut overlay, Some(&game_root), Some(&package_root), &names).unwrap_err();
+        assert!(error.contains("save WAL is full"), "{error}");
+        drop(overlay);
+        assert_eq!(std::fs::read(&wal).unwrap(), before);
+        let (mut overlay, _, _, _) = open_repair(&archive, &wal);
+        assert_eq!(overlay.read_file(pixi).unwrap(), script);
+    }
+
+    #[test]
+    fn non_utf8_archive_pixi_is_a_finished_comparison() {
+        let pixi = "Game/www/js/libs/pixi.js";
+        let script = b"const example = \"edited\";\n";
+        let temp = tempfile::tempdir().unwrap();
+        let archive = temp.path().join("game.7z");
+        let mut writer = ArchiveWriter::create(&archive).unwrap();
+        let big = vec![b'x'; 1 << 20];
+        writer
+            .push_archive_entries(
+                vec![
+                    ArchiveEntry::new_file("big.bin"),
+                    ArchiveEntry::new_file("Game/package.json"),
+                    ArchiveEntry::new_file("Game/www/js/rpg_core.js"),
+                    ArchiveEntry::new_file("Game/www/js/libs/pixi.js"),
+                ],
+                vec![
+                    big.as_slice().into(),
+                    br#"{"name":"game","main":"www/index.html"}"#.as_slice().into(),
+                    b"// mv core".as_slice().into(),
+                    b"\xff\xfe".as_slice().into(),
+                ],
+            )
+            .unwrap();
+        writer.finish().unwrap();
+        let wal = temp.path().join("play.wal");
+        seed_wal(
+            &archive,
+            &wal,
+            &[
+                (pixi, script),
+                (
+                    "Game/package.json",
+                    br#"{"name":"game","main":"www/index.html"}"#,
+                ),
+            ],
+        );
+        let (mut overlay, report) = replay(&archive, &wal);
+        assert_eq!(report.pixi_sourcemap_strips, 0);
+        assert_eq!(overlay.read_file(pixi).unwrap(), script);
+        assert!(overlay.upper_is_current_repair(pixi).unwrap());
+        assert!(overlay.solid_discarded_bytes() >= 1 << 20);
+        drop(overlay);
+        let wal_after = std::fs::read(&wal).unwrap();
+        let (mut overlay, report) = replay(&archive, &wal);
+        assert_eq!(report.pixi_sourcemap_strips, 0);
+        assert_eq!(overlay.read_file(pixi).unwrap(), script);
+        assert_eq!(overlay.solid_discarded_bytes(), 0);
+        assert_eq!(std::fs::read(&wal).unwrap(), wal_after);
     }
 
     #[test]

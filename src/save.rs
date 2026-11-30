@@ -25,6 +25,7 @@ pub const MAX_WAL_BYTES: u64 = 256 * 1024 * 1024;
 const FRAME_HEADER: usize = 12;
 const MAGIC: &[u8; 8] = b"RPGSAVE1";
 const MAX_KEY: usize = 4096;
+const WAL_FULL: &str = "save WAL is full (256 MiB limit)";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Entry {
@@ -51,7 +52,13 @@ pub struct Store {
     has_records: bool,
     /// Keys whose live bytes were written by the current Pixi repair. A later
     /// plain put, delete, or rename clears the mark in that same record.
+    /// The key is a third owned copy, so its length counts in `live_bytes`.
     current_repair: BTreeSet<String>,
+    /// Set when any current-repair mark has been committed for this binding.
+    /// A later plain put does not clear it, so legacy Pixi migration does not
+    /// run again after the marked bytes are edited.
+    legacy_migration_done: bool,
+    wal_limit: u64,
 }
 
 fn invalid(message: &str) -> io::Error {
@@ -179,6 +186,8 @@ impl Store {
                 binding: None,
                 has_records: false,
                 current_repair: BTreeSet::new(),
+                legacy_migration_done: false,
+                wal_limit: MAX_WAL_BYTES,
             };
             store.recover()?;
             Ok(store)
@@ -272,6 +281,28 @@ impl Store {
         self.ensure_healthy()?;
         validate_key(key)?;
         Ok(self.current_repair.contains(key))
+    }
+
+    /// Legacy Pixi migration has already been committed for this archive binding.
+    pub fn legacy_migration_done(&self) -> io::Result<bool> {
+        self.ensure_healthy()?;
+        Ok(self.legacy_migration_done)
+    }
+
+    /// The pre-write WAL capacity error. Nothing was written and the handle
+    /// is not poisoned. Write and sync failures are different errors.
+    pub(crate) fn is_unwritten_wal_full(error: &io::Error) -> bool {
+        error.kind() == io::ErrorKind::InvalidData && error.to_string() == WAL_FULL
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_wal_limit_for_test(&mut self, limit: u64) {
+        self.wal_limit = limit;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wal_len_for_test(&self) -> io::Result<u64> {
+        Ok(self.file.metadata()?.len())
     }
 
     pub fn put(&mut self, key: &str, bytes: &[u8]) -> io::Result<()> {
@@ -368,12 +399,12 @@ impl Store {
         if payload.len() > MAX_BYTES {
             return Err(invalid("save record exceeds 16 MiB limit"));
         }
-        if self.file.metadata()?.len() + FRAME_HEADER as u64 + payload.len() as u64 > MAX_WAL_BYTES
+        if self.file.metadata()?.len() + FRAME_HEADER as u64 + payload.len() as u64 > self.wal_limit
         {
-            return Err(invalid("save WAL is full (256 MiB limit)"));
+            return Err(invalid(WAL_FULL));
         }
         let (changes, repair_marks, binding) = self.decode_frame(&payload)?;
-        let size = self.check_size(&changes)?;
+        let size = self.check_size(&changes, &repair_marks)?;
         self.check_namespace(&changes)?;
         self.poisoned = true;
         self.file.write_all(&(payload.len() as u32).to_le_bytes())?;
@@ -406,6 +437,7 @@ impl Store {
         for (key, current) in marks {
             if current {
                 self.current_repair.insert(key);
+                self.legacy_migration_done = true;
             } else {
                 self.current_repair.remove(&key);
             }
@@ -447,7 +479,7 @@ impl Store {
         Ok(())
     }
 
-    fn check_size(&self, changes: &[(String, Entry)]) -> io::Result<usize> {
+    fn check_size(&self, changes: &[(String, Entry)], marks: &RepairMarks) -> io::Result<usize> {
         let mut size = self.live_bytes;
         for (key, value) in changes {
             if let Some(old) = self.entries.get(key) {
@@ -456,6 +488,18 @@ impl Store {
             size = size
                 .checked_add(cost(key, value))
                 .ok_or_else(|| invalid("save size overflow"))?;
+        }
+        for (key, current) in marks {
+            let was = self.current_repair.contains(key);
+            if *current && !was {
+                size = size
+                    .checked_add(key.len())
+                    .ok_or_else(|| invalid("save size overflow"))?;
+            } else if !*current && was {
+                size = size
+                    .checked_sub(key.len())
+                    .ok_or_else(|| invalid("save size underflow"))?;
+            }
         }
         if size > MAX_BYTES {
             return Err(invalid("total save state exceeds 16 MiB limit"));
@@ -490,7 +534,7 @@ impl Store {
                 return Err(invalid("save frame checksum mismatch"));
             }
             let (changes, repair_marks, binding) = self.decode_frame(&payload)?;
-            self.live_bytes = self.check_size(&changes)?;
+            self.live_bytes = self.check_size(&changes, &repair_marks)?;
             self.check_namespace(&changes)?;
             self.apply_changes(changes);
             self.apply_repair_marks(repair_marks);
@@ -666,12 +710,15 @@ mod tests {
             12 + payload as u64
         );
         assert!(store.is_current_repair(key).unwrap());
+        assert!(store.legacy_migration_done().unwrap());
         drop(store);
         let mut store = Store::open(temp.path()).unwrap();
         assert_eq!(store.get(key).unwrap().as_deref(), Some(bytes.as_slice()));
         assert!(store.is_current_repair(key).unwrap());
+        assert!(store.legacy_migration_done().unwrap());
         store.put(key, b"user edit").unwrap();
         assert!(!store.is_current_repair(key).unwrap());
+        assert!(store.legacy_migration_done().unwrap());
         let noted = fs::metadata(temp.path()).unwrap().len();
         store.note_current_repair(key).unwrap();
         assert!(store.is_current_repair(key).unwrap());
@@ -680,6 +727,21 @@ mod tests {
         assert_eq!(with_note - noted, 12 + note_payload as u64);
         store.note_current_repair(key).unwrap();
         assert_eq!(fs::metadata(temp.path()).unwrap().len(), with_note);
+    }
+
+    #[test]
+    fn current_repair_mark_is_charged_against_live_state() {
+        let temp = Temp::new();
+        let key = "js/libs/pixi.js";
+        let len = MAX_BYTES - (key.len() * 2 + 256);
+        let bytes = vec![b'x'; len];
+        let mut store = Store::open(temp.path()).unwrap();
+        store.put(key, &bytes).unwrap();
+        let error = store.note_current_repair(key).unwrap_err();
+        assert!(error.to_string().contains("16 MiB"));
+        assert!(!store.is_current_repair(key).unwrap());
+        assert!(!store.legacy_migration_done().unwrap());
+        assert_eq!(store.get(key).unwrap().unwrap(), bytes);
     }
 
     #[test]
