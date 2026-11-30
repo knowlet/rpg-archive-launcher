@@ -330,7 +330,7 @@ pub fn apply_repairs(
             None
         };
         match &pixi_choice {
-            Some(PixiArchiveChoice::Preserve) => {
+            Some(PixiArchiveChoice::Preserve | PixiArchiveChoice::FinishedPending) => {
                 overlay.note_current_repair(&path)?;
                 continue;
             }
@@ -418,6 +418,9 @@ enum PixiArchiveChoice {
     /// The visible bytes were already stripped once and the archive still
     /// cannot be read. Leave them, and the WAL, unchanged.
     HoldStripped,
+    /// A pending comparison finished without restoring archive text.
+    /// The visible bytes were already stripped once; mark them and stop.
+    FinishedPending,
 }
 
 /// Compare a live Upper Pixi entry with the bound archive member.
@@ -457,6 +460,9 @@ fn pixi_archive_choice(
         }
     };
     let Ok(archive_text) = std::str::from_utf8(&member) else {
+        if pending.is_some() {
+            return Ok(PixiArchiveChoice::FinishedPending);
+        }
         return Ok(PixiArchiveChoice::RepairVisible {
             compared: true,
             provisional: false,
@@ -493,10 +499,7 @@ fn choice_from_prior(prior: [u8; 32], archive_text: &str, visible: &[u8]) -> Pix
         }
         return PixiArchiveChoice::Restore(corrected, 0);
     }
-    PixiArchiveChoice::RepairVisible {
-        compared: true,
-        provisional: false,
-    }
+    PixiArchiveChoice::FinishedPending
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -893,6 +896,105 @@ mod tests {
         assert_eq!(overlay.read_file(pixi).unwrap(), stripped);
         assert_eq!(report.pixi_sourcemap_strips, 0);
         assert_eq!(std::fs::read(&wal).unwrap(), wal_after);
+    }
+
+    #[test]
+    fn user_edit_after_provisional_strip_is_not_restored() {
+        let pixi = "Game/www/js/libs/pixi.js";
+        let kept = b"const example = \"//# sourceMappingURL=pixi.js.map\";\n//# sourceMappingURL=pixi.js.map\n";
+        let stripped = b"const example = \"//# sourceMappingURL=pixi.js.map\";\n";
+        let edited = b"const example = \"\";\n";
+        let temp = tempfile::tempdir().unwrap();
+        let archive = fixture_archive(temp.path());
+        let wal = temp.path().join("play.wal");
+        seed_wal(&archive, &wal, &[(pixi, kept)]);
+
+        let tight = Limits {
+            max_file_bytes: 1,
+            ..Limits::default()
+        };
+        let (mut overlay, report) = replay_limits(&archive, &wal, tight);
+        assert_eq!(report.pixi_sourcemap_strips, 1);
+        assert_eq!(overlay.read_file(pixi).unwrap(), stripped);
+        assert!(overlay.pending_comparison(pixi).unwrap().is_some());
+        assert!(!overlay.legacy_migration_done().unwrap());
+        overlay.replace_file(pixi, edited).unwrap();
+        assert_eq!(overlay.read_file(pixi).unwrap(), edited);
+        assert!(overlay.pending_comparison(pixi).unwrap().is_none());
+        assert!(overlay.legacy_migration_done().unwrap());
+        assert!(!overlay.upper_is_current_repair(pixi).unwrap());
+        drop(overlay);
+
+        let (mut overlay, report) = replay(&archive, &wal);
+        assert_eq!(overlay.read_file(pixi).unwrap(), edited);
+        assert_eq!(report.pixi_sourcemap_strips, 0);
+        assert!(overlay.legacy_migration_done().unwrap());
+        drop(overlay);
+        let wal_after = std::fs::read(&wal).unwrap();
+        let (mut overlay, report) = replay(&archive, &wal);
+        assert_eq!(overlay.read_file(pixi).unwrap(), edited);
+        assert_eq!(report.pixi_sourcemap_strips, 0);
+        assert_eq!(std::fs::read(&wal).unwrap(), wal_after);
+    }
+
+    #[test]
+    fn pending_retry_keeps_the_remaining_trailer() {
+        let pixi = "Game/www/js/libs/pixi.js";
+        let twice = b"a();\n//# sourceMappingURL=pixi.js.map\n//# sourceMappingURL=pixi.js.map\n";
+        let once = b"a();\n//# sourceMappingURL=pixi.js.map\n";
+        let temp = tempfile::tempdir().unwrap();
+        let archive = minimal_pixi_archive(temp.path(), b"keep();\n");
+        let wal = temp.path().join("play.wal");
+        seed_wal(&archive, &wal, &[(pixi, twice)]);
+
+        let tight = Limits {
+            max_file_bytes: 1,
+            ..Limits::default()
+        };
+        let (mut overlay, report) = replay_limits(&archive, &wal, tight);
+        assert_eq!(report.pixi_sourcemap_strips, 1);
+        assert_eq!(overlay.read_file(pixi).unwrap(), once);
+        assert!(overlay.pending_comparison(pixi).unwrap().is_some());
+        assert!(!overlay.upper_is_current_repair(pixi).unwrap());
+        drop(overlay);
+
+        let (mut overlay, report) = replay(&archive, &wal);
+        assert_eq!(report.pixi_sourcemap_strips, 0);
+        assert_eq!(overlay.read_file(pixi).unwrap(), once);
+        assert!(overlay.pending_comparison(pixi).unwrap().is_none());
+        assert!(overlay.upper_is_current_repair(pixi).unwrap());
+        drop(overlay);
+        let wal_after = std::fs::read(&wal).unwrap();
+        let (mut overlay, report) = replay(&archive, &wal);
+        assert_eq!(overlay.read_file(pixi).unwrap(), once);
+        assert_eq!(report.pixi_sourcemap_strips, 0);
+        assert_eq!(std::fs::read(&wal).unwrap(), wal_after);
+    }
+
+    #[test]
+    fn pending_retry_of_non_utf8_keeps_the_remaining_trailer() {
+        let pixi = "Game/www/js/libs/pixi.js";
+        let twice = b"a();\n//# sourceMappingURL=pixi.js.map\n//# sourceMappingURL=pixi.js.map\n";
+        let once = b"a();\n//# sourceMappingURL=pixi.js.map\n";
+        let temp = tempfile::tempdir().unwrap();
+        let archive = minimal_pixi_archive(temp.path(), b"\xff\xfe");
+        let wal = temp.path().join("play.wal");
+        seed_wal(&archive, &wal, &[(pixi, twice)]);
+
+        let tight = Limits {
+            max_file_bytes: 1,
+            ..Limits::default()
+        };
+        let (mut overlay, _) = replay_limits(&archive, &wal, tight);
+        assert_eq!(overlay.read_file(pixi).unwrap(), once);
+        assert!(overlay.pending_comparison(pixi).unwrap().is_some());
+        drop(overlay);
+
+        let (mut overlay, report) = replay(&archive, &wal);
+        assert_eq!(report.pixi_sourcemap_strips, 0);
+        assert_eq!(overlay.read_file(pixi).unwrap(), once);
+        assert!(overlay.pending_comparison(pixi).unwrap().is_none());
+        assert!(overlay.upper_is_current_repair(pixi).unwrap());
     }
 
     #[test]

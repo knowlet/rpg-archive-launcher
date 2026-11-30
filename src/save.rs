@@ -9,8 +9,9 @@
 //! The WAL is intentionally not compacted and capped at 256 MiB on disk.
 //! Once full, mutations fail without changing state; export/migration is required.
 //! Accounted live state and each record are limited to 16 MiB. A repair mark
-//! written when only entry costs were limited still recovers; new writes use
-//! the full total. Transient serialization/recovery buffers can consume
+//! written when only entry costs were limited still recovers. From the first
+//! opcode 8 or 9 frame on, recovery uses the full total, as new writes do.
+//! Transient serialization/recovery buffers can consume
 //! additional bounded memory. Deleted-key markers
 //! count against that limit. A failed write poisons this handle: reopen to recover.
 //! Every Unix open syncs the parent directory. On other platforms this implementation
@@ -50,6 +51,8 @@ struct FrameBody {
     changes: Changes,
     repair_marks: RepairMarks,
     pending: Pending,
+    /// The replacement in this frame is ineligible for legacy Pixi restoration.
+    seal_legacy: bool,
 }
 
 pub struct Store {
@@ -69,6 +72,8 @@ pub struct Store {
     /// SHA-256 of the Upper bytes from before a provisional Pixi strip.
     /// The live bytes are the stripped result and the archive comparison is
     /// still pending. A later put, delete, rename, or finished repair clears it.
+    /// A put that replaces these bytes also records, in that same frame, that
+    /// legacy restoration no longer applies.
     provisional: BTreeMap<String, [u8; 32]>,
     /// Set when any current-repair mark has been committed for this binding.
     /// A later plain put does not clear it, so legacy Pixi migration does not
@@ -246,6 +251,7 @@ impl Store {
                     changes: Vec::new(),
                     repair_marks: Vec::new(),
                     pending: Vec::new(),
+                    seal_legacy: false,
                 },
                 Some(Binding {
                     game_id: payload[1..17].try_into().unwrap(),
@@ -334,11 +340,20 @@ impl Store {
     }
 
     pub fn put(&mut self, key: &str, bytes: &[u8]) -> io::Result<()> {
+        self.ensure_healthy()?;
         validate_key(key)?;
         if bytes.len() > MAX_BYTES {
             return Err(invalid("save exceeds 16 MiB limit"));
         }
-        let mut payload = vec![1];
+        // Replacing a pending comparison seals legacy migration in this frame.
+        // The new bytes are not the current repair, so a final trailer can
+        // still be removed later.
+        let opcode = if self.provisional.contains_key(key) {
+            9
+        } else {
+            1
+        };
+        let mut payload = vec![opcode];
         encode_key(&mut payload, key);
         payload.extend_from_slice(bytes);
         self.commit(payload)
@@ -463,6 +478,7 @@ impl Store {
         self.apply_changes(body.changes);
         self.apply_repair_marks(body.repair_marks);
         self.apply_pending(body.pending);
+        self.apply_legacy_seal(body.seal_legacy);
         self.binding = binding.or(self.binding);
         self.has_records = true;
         self.live_bytes = size;
@@ -502,6 +518,12 @@ impl Store {
                     self.provisional.remove(&key);
                 }
             }
+        }
+    }
+
+    fn apply_legacy_seal(&mut self, seal: bool) {
+        if seal {
+            self.legacy_migration_done = true;
         }
     }
 
@@ -618,7 +640,10 @@ impl Store {
         let mut offset = MAGIC.len() as u64;
         // Entry costs alone, the admission rule of stores written before a
         // repair mark was charged. `live_bytes` still tracks the full total.
+        // Opcode 8 and 9, and every frame after the first of either, use the
+        // full total: older writers could not produce those records.
         let mut legacy_bytes = 0usize;
+        let mut full_limit = false;
         while offset < length {
             if length - offset < FRAME_HEADER as u64 {
                 return self.truncate_tail(offset);
@@ -644,20 +669,28 @@ impl Store {
             }
             let (body, binding) = self.decode_frame(&payload)?;
             let next_legacy = self.entry_size(legacy_bytes, &body.changes)?;
-            if next_legacy > MAX_BYTES {
-                return Err(invalid(LIVE_FULL));
-            }
-            self.live_bytes = self.accounted_size(
+            let next_full = self.accounted_size(
                 self.live_bytes,
                 &body.changes,
                 &body.repair_marks,
                 &body.pending,
             )?;
+            let opcode = payload.first().copied().unwrap_or(0);
+            if full_limit || matches!(opcode, 8 | 9) {
+                if next_full > MAX_BYTES {
+                    return Err(invalid(LIVE_FULL));
+                }
+                full_limit = true;
+            } else if next_legacy > MAX_BYTES {
+                return Err(invalid(LIVE_FULL));
+            }
+            self.live_bytes = next_full;
             legacy_bytes = next_legacy;
             self.check_namespace(&body.changes)?;
             self.apply_changes(body.changes);
             self.apply_repair_marks(body.repair_marks);
             self.apply_pending(body.pending);
+            self.apply_legacy_seal(body.seal_legacy);
             self.binding = binding.or(self.binding);
             self.has_records = true;
             offset += FRAME_HEADER as u64 + size as u64;
@@ -699,6 +732,7 @@ fn frame(changes: Changes, repair_marks: RepairMarks, pending: Pending) -> io::R
         changes,
         repair_marks,
         pending,
+        seal_legacy: false,
     })
 }
 
@@ -713,6 +747,17 @@ fn decode(payload: &[u8], entries: &BTreeMap<String, Entry>) -> io::Result<Frame
             vec![(key.clone(), false)],
             vec![(key, None)],
         ),
+        // User replacement of a pending comparison. The new bytes are not the
+        // current repair; legacy restoration does not apply to them.
+        9 => {
+            let mut body = frame(
+                vec![(key.clone(), Entry::Data(rest.to_vec()))],
+                vec![(key.clone(), false)],
+                vec![(key, None)],
+            )?;
+            body.seal_legacy = true;
+            Ok(body)
+        }
         // Current-repair bytes and their mark share this frame.
         6 => frame(
             vec![(key.clone(), Entry::Data(rest.to_vec()))],
@@ -921,7 +966,12 @@ mod tests {
         assert!(store.legacy_migration_done().unwrap());
         assert_eq!(store.get(marked).unwrap().unwrap(), marked_bytes);
         assert_eq!(store.lookup(filler).unwrap(), Some(Entry::Deleted));
-        store.put("n", b"ok").unwrap();
+        let error = store.put(filler, &vec![b'y'; filler_len]).unwrap_err();
+        assert!(error.to_string().contains("16 MiB"), "{error}");
+        assert_eq!(store.lookup(filler).unwrap(), Some(Entry::Deleted));
+        store.put(filler, &vec![b'y'; filler_len - 1]).unwrap();
+        assert_eq!(store.get(filler).unwrap().unwrap().len(), filler_len - 1);
+        assert!(store.is_current_repair(marked).unwrap());
     }
 
     #[test]
@@ -930,9 +980,13 @@ mod tests {
         let key = "js/libs/pixi.js";
         let mut store = Store::open(temp.path()).unwrap();
         store.put(key, b"before").unwrap();
+        assert!(!store.legacy_migration_done().unwrap());
         store
             .put_pending_comparison(key, b"after", [7; 32])
             .unwrap();
+        store.put("other", b"x").unwrap();
+        assert_eq!(store.pending_comparison(key).unwrap(), Some([7; 32]));
+        assert!(!store.legacy_migration_done().unwrap());
         assert_eq!(store.get(key).unwrap().unwrap(), b"after");
         assert_eq!(store.pending_comparison(key).unwrap(), Some([7; 32]));
         assert!(!store.is_current_repair(key).unwrap());
@@ -942,7 +996,65 @@ mod tests {
         assert_eq!(store.pending_comparison(key).unwrap(), Some([7; 32]));
         store.put(key, b"user").unwrap();
         assert_eq!(store.pending_comparison(key).unwrap(), None);
+        assert!(store.legacy_migration_done().unwrap());
+        assert!(!store.is_current_repair(key).unwrap());
         assert_eq!(store.get(key).unwrap().unwrap(), b"user");
+        drop(store);
+        let store = Store::open(temp.path()).unwrap();
+        assert_eq!(store.get(key).unwrap().unwrap(), b"user");
+        assert_eq!(store.pending_comparison(key).unwrap(), None);
+        assert!(store.legacy_migration_done().unwrap());
+        assert!(!store.is_current_repair(key).unwrap());
+    }
+
+    #[test]
+    fn crafted_opcode8_over_the_live_limit_is_rejected() {
+        let temp = Temp::new();
+        let key = "m";
+        let len = MAX_BYTES - (key.len() * 2 + 256) - (key.len() + 32) + 1;
+        let bytes = vec![b'x'; len];
+        let mut store = Store::open(temp.path()).unwrap();
+        store.put(key, &bytes).unwrap();
+        drop(store);
+        let mut payload = vec![8];
+        encode_key(&mut payload, key);
+        payload.extend_from_slice(&[9u8; 32]);
+        payload.extend_from_slice(&bytes);
+        append_frame(&temp.path(), &payload);
+        let before = fs::read(temp.path()).unwrap();
+        let error = Store::open(temp.path())
+            .err()
+            .expect("opened an over-limit store");
+        assert!(error.to_string().contains("16 MiB"), "{error}");
+        assert_eq!(fs::read(temp.path()).unwrap(), before);
+    }
+
+    #[test]
+    fn frames_after_opcode8_use_the_full_live_limit() {
+        let temp = Temp::new();
+        let key = "m";
+        let len = MAX_BYTES - (key.len() * 2 + 256) - 258;
+        let bytes = vec![b'x'; len];
+        let mut store = Store::open(temp.path()).unwrap();
+        store.put(key, &bytes).unwrap();
+        store.put_pending_comparison(key, &bytes, [4; 32]).unwrap();
+        drop(store);
+        assert!(
+            Store::open(temp.path())
+                .unwrap()
+                .pending_comparison(key)
+                .unwrap()
+                .is_some()
+        );
+        let mut payload = vec![1];
+        encode_key(&mut payload, "n");
+        append_frame(&temp.path(), &payload);
+        let before = fs::read(temp.path()).unwrap();
+        let error = Store::open(temp.path())
+            .err()
+            .expect("opened an over-limit store");
+        assert!(error.to_string().contains("16 MiB"), "{error}");
+        assert_eq!(fs::read(temp.path()).unwrap(), before);
     }
 
     #[test]
