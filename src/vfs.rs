@@ -110,8 +110,71 @@ impl Overlay {
         self.contents(path, file_limit(path, None))
     }
 
+    /// Live Upper bytes. Tombstones and archive-only paths are `Ok(None)`.
+    pub(crate) fn live_upper_file(&self, path: &str) -> Result<Option<Vec<u8>>> {
+        Self::validate(path)?;
+        self.upper.get(path).map_err(|e| e.to_string())
+    }
+
+    /// Bound archive member, ignoring Upper data and tombstones.
+    pub(crate) fn archive_member(&mut self, path: &str) -> Result<Option<Vec<u8>>> {
+        Self::validate(path)?;
+        let Some(size) = self.archive.file_size(path) else {
+            return Ok(None);
+        };
+        let limit = file_limit(path, None);
+        if size > limit as u64 {
+            return Err("file exceeds bounded Overlay buffer limit".into());
+        }
+        let data = self.archive.read(path)?;
+        if data.len() > limit {
+            return Err("file exceeds bounded Overlay buffer limit".into());
+        }
+        Ok(Some(data))
+    }
+
     /// Replace the visible contents of an existing file in Upper.
     pub fn replace_file(&mut self, path: &str, data: &[u8]) -> Result<()> {
+        self.write_upper(path, data, false)
+    }
+
+    /// Replace an existing file and record that the current repair produced it,
+    /// in the same WAL frame as the bytes.
+    pub(crate) fn replace_current_repair(&mut self, path: &str, data: &[u8]) -> Result<()> {
+        self.write_upper(path, data, true)
+    }
+
+    /// The live Upper entry was produced by the current repair.
+    pub(crate) fn upper_is_current_repair(&self, path: &str) -> Result<bool> {
+        Self::validate(path)?;
+        self.upper
+            .is_current_repair(path)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Legacy Pixi migration has already been committed for this archive binding.
+    pub(crate) fn legacy_migration_done(&self) -> Result<bool> {
+        self.upper
+            .legacy_migration_done()
+            .map_err(|e| e.to_string())
+    }
+
+    /// Digest of the Upper bytes from before a provisional strip.
+    pub(crate) fn pending_comparison(&self, path: &str) -> Result<Option<[u8; 32]>> {
+        Self::validate(path)?;
+        self.upper
+            .pending_comparison(path)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Write the stripped bytes and the digest of the bytes they replaced.
+    /// The archive comparison stays pending.
+    pub(crate) fn record_pending_strip(
+        &mut self,
+        path: &str,
+        prior_sha256: [u8; 32],
+        data: &[u8],
+    ) -> Result<()> {
         Self::validate(path)?;
         let limit = file_limit(path, None);
         if data.len() > limit {
@@ -120,7 +183,54 @@ impl Overlay {
         if !self.exists(path)? {
             return Err("file not found".into());
         }
-        self.upper.put(path, data).map_err(|e| e.to_string())
+        self.upper
+            .put_pending_comparison(path, data, prior_sha256)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Record that the live Upper bytes are already the current repair.
+    /// A metadata-only note that does not fit in the WAL, or that would put
+    /// live state over 16 MiB, leaves the mark unset and returns `Ok`.
+    /// Write and sync failures still fail.
+    pub(crate) fn note_current_repair(&mut self, path: &str) -> Result<()> {
+        Self::validate(path)?;
+        match self.upper.note_current_repair(path) {
+            Ok(()) => Ok(()),
+            Err(error) if Store::is_unwritten_capacity(&error) => Ok(()),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_wal_limit_for_test(&mut self, limit: u64) {
+        self.upper.set_wal_limit_for_test(limit);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wal_len_for_test(&self) -> Result<u64> {
+        self.upper.wal_len_for_test().map_err(|e| e.to_string())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn solid_discarded_bytes(&self) -> u64 {
+        self.archive.solid_discarded_bytes()
+    }
+
+    fn write_upper(&mut self, path: &str, data: &[u8], current_repair: bool) -> Result<()> {
+        Self::validate(path)?;
+        let limit = file_limit(path, None);
+        if data.len() > limit {
+            return Err("file exceeds bounded Overlay buffer limit".into());
+        }
+        if !self.exists(path)? {
+            return Err("file not found".into());
+        }
+        let result = if current_repair {
+            self.upper.put_current_repair(path, data)
+        } else {
+            self.upper.put(path, data)
+        };
+        result.map_err(|e| e.to_string())
     }
 
     pub fn read_at(&mut self, path: &str, offset: u64, length: usize) -> Result<Vec<u8>> {

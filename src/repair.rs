@@ -23,7 +23,12 @@ static WINDOW_INIT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"Window_Base\.prototype\.initialize\.call\s*\(.*\)").unwrap());
 static COLOR_INDEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"this\._colorIndex\s*=\s*0\s*;").unwrap());
-static PIXI_MAP: LazyLock<Regex> =
+// Match only the complete final annotation line, not arbitrary substrings.
+static PIXI_MAP: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?m)^[ \t]*//# sourceMappingURL=pixi\.js\.map[ \t]*(?:\r?\n)?\z").unwrap()
+});
+// The unanchored pattern earlier play builds wrote into Upper.
+static PREVIOUS_PIXI_MAP: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"//# sourceMappingURL=pixi\.js\.map\s*\n?").unwrap());
 
 pub fn is_apple_double(name: &str) -> bool {
@@ -124,6 +129,32 @@ pub fn remove_pixi_sourcemap(content: &str) -> (String, usize) {
     (PIXI_MAP.replace_all(content, "").into_owned(), count)
 }
 
+pub(crate) fn previous_pixi_sourcemap_repair(content: &str) -> String {
+    let count = PREVIOUS_PIXI_MAP.find_iter(content).count();
+    if count == 0 {
+        return content.to_owned();
+    }
+    PREVIOUS_PIXI_MAP.replace_all(content, "").into_owned()
+}
+
+/// Corrected archive text when `upper` is still the previous repair of that member.
+/// The count is the number of annotations removed from the archive member.
+pub(crate) fn corrected_previous_pixi_damage(
+    upper: &[u8],
+    archive_member: &[u8],
+) -> Option<(String, usize)> {
+    let upper_text = std::str::from_utf8(upper).ok()?;
+    let archive_text = std::str::from_utf8(archive_member).ok()?;
+    if upper_text != previous_pixi_sourcemap_repair(archive_text) {
+        return None;
+    }
+    let (corrected, count) = remove_pixi_sourcemap(archive_text);
+    if corrected.as_bytes() == upper {
+        return None;
+    }
+    Some((corrected, count))
+}
+
 pub fn fix_package_name(content: &str) -> Option<String> {
     let mut value: Value = serde_json::from_str(content).ok()?;
     let Value::Object(ref mut map) = value else {
@@ -186,6 +217,51 @@ mod tests {
         let (out, n) = remove_pixi_sourcemap(input);
         assert_eq!(n, 1);
         assert!(!out.contains("sourceMappingURL"));
+    }
+
+    #[test]
+    fn pixi_map_repair_preserves_code_and_other_map_names() {
+        for input in [
+            r#"const example = "//# sourceMappingURL=pixi.js.map";"#,
+            "//# sourceMappingURL=pixi.js.map.backup\n",
+            "//# sourceMappingURL=pixi.js.map?debug=1\n",
+            "console.log(1); //# sourceMappingURL=pixi.js.map\n",
+            "//# sourceMappingURL=pixi.js.map\nrun();\n",
+            "const text = `\n//# sourceMappingURL=pixi.js.map\n`;\n",
+        ] {
+            assert_eq!(remove_pixi_sourcemap(input), (input.to_owned(), 0));
+        }
+    }
+
+    #[test]
+    fn pixi_map_repair_preserves_line_boundaries_and_is_idempotent() {
+        for newline in ["\n", "\r\n"] {
+            let input = format!("run();{newline}  //# sourceMappingURL=pixi.js.map \t{newline}");
+            let (out, count) = remove_pixi_sourcemap(&input);
+            assert_eq!(count, 1);
+            assert_eq!(out, format!("run();{newline}"));
+            assert_eq!(remove_pixi_sourcemap(&out), (out, 0));
+        }
+        assert_eq!(
+            remove_pixi_sourcemap("//# sourceMappingURL=pixi.js.map"),
+            (String::new(), 1)
+        );
+    }
+
+    #[test]
+    fn previous_pixi_damage_matches_only_the_old_repair_output() {
+        let archive = "const example = \"//# sourceMappingURL=pixi.js.map\";\n//# sourceMappingURL=pixi.js.map\n";
+        let damaged = "const example = \"\";\n";
+        let corrected = "const example = \"//# sourceMappingURL=pixi.js.map\";\n";
+        assert_eq!(previous_pixi_sourcemap_repair(archive), damaged);
+        let (restored, count) =
+            corrected_previous_pixi_damage(damaged.as_bytes(), archive.as_bytes()).unwrap();
+        assert_eq!((restored.as_str(), count), (corrected, 1));
+        assert!(corrected_previous_pixi_damage(corrected.as_bytes(), archive.as_bytes()).is_none());
+        assert!(
+            corrected_previous_pixi_damage(b"const example = \"edited\";\n", archive.as_bytes())
+                .is_none()
+        );
     }
 
     #[test]
