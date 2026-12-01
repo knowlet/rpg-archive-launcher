@@ -76,6 +76,7 @@ pub fn validate_key(key: &str) -> io::Result<()> {
             .split('.')
             .next()
             .unwrap_or("")
+            .trim_end_matches(' ')
             .to_ascii_uppercase();
         let reserved = matches!(
             stem.as_str(),
@@ -642,6 +643,7 @@ mod tests {
                     format!("{prefix}{digit}"),
                     format!("save/{prefix}{digit}.json"),
                     format!("{prefix}{digit}/save.json"),
+                    format!("{prefix}{digit} .json"),
                 ] {
                     assert!(validate_key(&key).is_err(), "{key:?}");
                 }

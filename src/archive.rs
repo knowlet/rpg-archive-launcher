@@ -68,6 +68,7 @@ pub fn validate_archive_path(name: &str) -> Result<()> {
             .split('.')
             .next()
             .unwrap_or("")
+            .trim_end_matches(' ')
             .to_ascii_uppercase();
         if matches!(
             stem.as_str(),
@@ -501,6 +502,7 @@ mod tests {
                     format!("{prefix}{digit}"),
                     format!("data/{prefix}{digit}.json"),
                     format!("{prefix}{digit}/data.json"),
+                    format!("{prefix}{digit} .json"),
                 ] {
                     assert!(validate_archive_path(&name).is_err(), "{name:?}");
                 }
