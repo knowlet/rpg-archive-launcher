@@ -150,7 +150,8 @@ struct VolumeSnapshot {
 #[derive(Debug)]
 pub struct VolumeChain {
     files: Vec<File>,
-    lengths: Vec<u64>,
+    /// Cumulative exclusive end offsets; repeated ends represent empty parts.
+    ends: Vec<u64>,
     snapshots: Vec<VolumeSnapshot>,
     total: u64,
     position: u64,
@@ -184,7 +185,7 @@ impl VolumeChain {
             }
         }
         let mut files = Vec::with_capacity(paths.len());
-        let mut lengths = Vec::with_capacity(paths.len());
+        let mut ends = Vec::with_capacity(paths.len());
         let mut snapshots = Vec::with_capacity(paths.len());
         let mut total = 0u64;
         for path in paths {
@@ -206,7 +207,7 @@ impl VolumeChain {
             total = total
                 .checked_add(len)
                 .ok_or_else(|| "volume set size overflow".to_string())?;
-            lengths.push(len);
+            ends.push(total);
             snapshots.push(VolumeSnapshot {
                 len,
                 modified: meta.modified().ok(),
@@ -215,7 +216,7 @@ impl VolumeChain {
         }
         Ok(Self {
             files,
-            lengths,
+            ends,
             snapshots,
             total,
             position: 0,
@@ -241,16 +242,19 @@ impl VolumeChain {
     }
 
     fn locate(&self, pos: u64) -> (usize, u64) {
-        let mut offset = 0u64;
-        for (index, &len) in self.lengths.iter().enumerate() {
-            if pos < offset + len {
-                return (index, pos - offset);
-            }
-            offset += len;
+        if self.ends.len() == 1 {
+            return (0, pos.min(self.total));
+        }
+        // Upper bound skips empty parts at this offset and finds the first
+        // volume whose exclusive end contains pos. Offsets were checked at open.
+        let index = self.ends.partition_point(|&end| end <= pos);
+        if index < self.ends.len() {
+            let start = index.checked_sub(1).map_or(0, |prev| self.ends[prev]);
+            return (index, pos - start);
         }
         (
             self.files.len().saturating_sub(1),
-            self.lengths.last().copied().unwrap_or(0),
+            self.snapshots.last().map_or(0, |snap| snap.len),
         )
     }
 }
@@ -263,18 +267,37 @@ impl Read for VolumeChain {
         let (mut volume, mut local) = self.locate(self.position);
         let mut written = 0usize;
         while written < buf.len() && self.position < self.total {
-            let file = &mut self.files[volume];
-            file.seek(SeekFrom::Start(local))?;
-            let remaining_in_volume = self.lengths[volume].saturating_sub(local);
-            let chunk = (buf.len() - written).min(remaining_in_volume as usize);
-            let count = file.read(&mut buf[written..written + chunk])?;
-            if count == 0 {
-                break;
+            let remaining_in_volume = self.snapshots[volume].len.saturating_sub(local);
+            if remaining_in_volume == 0 {
+                // Empty parts do not mark the end of the logical byte stream.
+                volume += 1;
+                local = 0;
+                continue;
             }
+            let chunk = (buf.len() - written)
+                .min(usize::try_from(remaining_in_volume).unwrap_or(usize::MAX));
+            let file = &mut self.files[volume];
+            let count = match file
+                .seek(SeekFrom::Start(local))
+                .and_then(|_| file.read(&mut buf[written..written + chunk]))
+            {
+                Ok(0) if written == 0 => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "split volume ended before its recorded length",
+                    ));
+                }
+                Ok(0) => break,
+                Ok(count) => count,
+                // Read must report bytes already consumed before an error. A
+                // subsequent read retries at the first unread logical byte.
+                Err(_) if written > 0 => break,
+                Err(err) => return Err(err),
+            };
             written += count;
             self.position += count as u64;
             local += count as u64;
-            if local >= self.lengths[volume] {
+            if local >= self.snapshots[volume].len {
                 volume += 1;
                 local = 0;
             }
@@ -326,6 +349,40 @@ impl Seek for VolumeChain {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn indexed_lookup_matches_linear_reference_with_empty_parts_and_boundaries() {
+        let temp = tempfile::tempdir().unwrap();
+        let lengths: Vec<u64> = (0..31)
+            .map(|i| match i % 7 {
+                0 | 2 | 6 => 0,
+                _ => (i % 19 + 1) as u64,
+            })
+            .collect();
+        let paths: Vec<_> = lengths
+            .iter()
+            .enumerate()
+            .map(|(i, len)| {
+                let path = temp.path().join(format!("fixture.7z.{:03}", i + 1));
+                std::fs::write(&path, vec![0; *len as usize]).unwrap();
+                path
+            })
+            .collect();
+        let chain = VolumeChain::open(&paths).unwrap();
+        let reference = |pos| {
+            let mut offset = 0;
+            for (index, &len) in lengths.iter().enumerate() {
+                if pos < offset + len {
+                    return (index, pos - offset);
+                }
+                offset += len;
+            }
+            (lengths.len() - 1, *lengths.last().unwrap())
+        };
+        for pos in 0..=chain.total_len() + 1 {
+            assert_eq!(chain.locate(pos), reference(pos), "offset {pos}");
+        }
+    }
 
     #[test]
     fn parse_volume_suffix_os_strips_part_index_from_stem() {
